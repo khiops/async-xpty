@@ -1033,51 +1033,71 @@ mod tests {
         unsafe { (File::from_raw_handle(reader), File::from_raw_handle(writer)) }
     }
 
-    #[tokio::test]
-    async fn output_pump_answers_after_input_pump_closes() {
-        let (mut conpty_input, stdin) = anonymous_pipe();
-        let (stdout, mut conpty_output) = anonymous_pipe();
-        let (input, mut output, input_task) = start_io_pumps(
-            SendHandle(stdin.into_raw_handle()),
-            SendHandle(stdout.into_raw_handle()),
-        );
-
-        input.send(b"input".to_vec()).await.unwrap();
-        let mut user_input = [0; 5];
-        conpty_input.read_exact(&mut user_input).unwrap();
-        assert_eq!(&user_input, b"input");
-        drop(input);
-        tokio::time::timeout(Duration::from_secs(2), input_task)
-            .await
-            .expect("input pump did not stop")
-            .unwrap();
-
-        conpty_output.write_all(b"\x1b[6n").unwrap();
-        let query = tokio::time::timeout(Duration::from_secs(2), output.recv())
-            .await
-            .expect("output pump stalled")
-            .unwrap()
-            .unwrap();
-        assert_eq!(query, b"\x1b[6n");
-        drop(conpty_output);
-        let _ = tokio::time::timeout(Duration::from_secs(2), output.recv())
-            .await
-            .expect("output pump did not finish");
-        assert!(tokio::time::timeout(Duration::from_secs(2), output.recv())
-            .await
-            .expect("output pump did not close the channel")
-            .is_none());
-
-        let (response_tx, response_rx) = std::sync::mpsc::channel();
+    #[test]
+    fn output_pump_answers_after_input_pump_closes() {
+        // Keep the entire test bounded, including blocking pipe calls and
+        // runtime shutdown if a pump stops making progress.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut response = Vec::new();
-            let _ = response_tx.send(conpty_input.read_to_end(&mut response).map(|_| response));
+            let result = std::panic::catch_unwind(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let (mut conpty_input, stdin) = anonymous_pipe();
+                    let (stdout, mut conpty_output) = anonymous_pipe();
+                    let (input, mut output, input_task) = start_io_pumps(
+                        SendHandle(stdin.into_raw_handle()),
+                        SendHandle(stdout.into_raw_handle()),
+                    );
+
+                    input.send(b"input".to_vec()).await.unwrap();
+                    let mut user_input = [0; 5];
+                    conpty_input.read_exact(&mut user_input).unwrap();
+                    assert_eq!(&user_input, b"input");
+                    drop(input);
+                    tokio::time::timeout(Duration::from_secs(2), input_task)
+                        .await
+                        .expect("input pump did not stop")
+                        .unwrap();
+
+                    conpty_output.write_all(b"\x1b[6n").unwrap();
+                    let query = tokio::time::timeout(Duration::from_secs(2), output.recv())
+                        .await
+                        .expect("output pump stalled")
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(query, b"\x1b[6n");
+                    drop(conpty_output);
+                    let _ = tokio::time::timeout(Duration::from_secs(2), output.recv())
+                        .await
+                        .expect("output pump did not finish");
+                    assert!(tokio::time::timeout(Duration::from_secs(2), output.recv())
+                        .await
+                        .expect("output pump did not close the channel")
+                        .is_none());
+
+                    let (response_tx, response_rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let mut response = Vec::new();
+                        let _ = response_tx
+                            .send(conpty_input.read_to_end(&mut response).map(|_| response));
+                    });
+                    let response = response_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("stdin handle remained open")
+                        .unwrap();
+                    assert_eq!(response, b"\x1b[1;1R", "cursor response went missing");
+                });
+                runtime.shutdown_timeout(Duration::from_secs(2));
+            });
+            let _ = done_tx.send(result);
         });
-        let response = response_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("stdin handle remained open")
-            .unwrap();
-        assert_eq!(response, b"\x1b[1;1R", "cursor response went missing");
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("pump test exceeded its deadline")
+            .expect("pump test panicked");
     }
 
     /// Counts wake-ups. Each one asks the runtime to poll the task again.
