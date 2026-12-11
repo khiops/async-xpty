@@ -49,3 +49,50 @@ async fn conpty_cmd_survives_3s() {
 fn conpty_cmd_survives_3s() {
     println!("Skipped");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn conpty_writer_reaches_shell() {
+    use async_xpty::CommandBuilder;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{timeout, Duration};
+
+    let cmd = CommandBuilder::new("cmd.exe").arg("/k").size(80, 24);
+    let mut proc = cmd.spawn().await.expect("spawn failed");
+    let mut reader = proc.reader();
+    let mut writer = proc.writer();
+    let acknowledgement = b"\r\nXPTY_WRITER_ACK_3";
+    let mut output = Vec::new();
+
+    let result = timeout(Duration::from_secs(8), async {
+        writer.write_all(b"echo XPTY_WRITER_ACK_3\r\n").await?;
+        let mut chunk = [0; 4096];
+        loop {
+            let count = reader.read(&mut chunk).await?;
+            if count == 0 {
+                return Err(std::io::Error::other(
+                    "ConPTY output closed before acknowledgement",
+                ));
+            }
+            output.extend_from_slice(&chunk[..count]);
+            if output
+                .windows(acknowledgement.len())
+                .any(|part| part == acknowledgement)
+            {
+                return Ok(());
+            }
+        }
+    })
+    .await;
+
+    proc.kill_tree().expect("failed to stop test shell");
+    timeout(Duration::from_secs(5), proc.wait())
+        .await
+        .expect("test shell did not exit")
+        .expect("failed to wait for test shell");
+    assert!(
+        matches!(result, Ok(Ok(()))),
+        "writer did not reach shell: {result:?}; output: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+}

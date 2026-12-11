@@ -15,14 +15,11 @@
 //! `ReadFile`/`WriteFile` calls are dispatched to `tokio::task::spawn_blocking`
 //! so the async executor remains unblocked.
 //!
-//! # ConPTY `\x1b[6n` deadlock fix
+//! # Cursor-position requests
 //!
-//! ConPTY occasionally injects a DSR (cursor position request) `\x1b[6n` into
-//! the output stream. If the reader doesn't respond with `\x1b[{row};{col}R`,
-//! ConPTY will stall all I/O. The reader in this module detects this sequence
-//! in output chunks and immediately writes a static `\x1b[1;1R` back to the
-//! input pipe as a best-effort response. The lasterm agent's vt100 state mirror
-//! provides accurate responses at a higher level.
+//! The reader detects `\x1b[6n` in output chunks and sends a static
+//! `\x1b[1;1R` response on the input pipe. Standard ConPTY creation does not
+//! request cursor inheritance.
 
 use std::io;
 use std::sync::Arc;
@@ -67,9 +64,9 @@ const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 /// `PROC_THREAD_ATTRIBUTE_JOB_LIST` attribute identifier.
 const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
 
-/// The DSR sequence ConPTY injects. Detecting this prevents a deadlock.
+/// A cursor-position request in terminal output.
 const DSR_QUERY: &[u8] = b"\x1b[6n";
-/// A static cursor-position response, sufficient to unblock ConPTY.
+/// A static cursor-position response.
 const DSR_RESPONSE: &[u8] = b"\x1b[1;1R";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -87,6 +84,12 @@ struct SendHandle(HANDLE);
 // reference-counted by the kernel and safe to use from any thread.
 unsafe impl Send for SendHandle {}
 unsafe impl Sync for SendHandle {}
+
+impl SendHandle {
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
 
 impl Drop for SendHandle {
     fn drop(&mut self) {
@@ -185,25 +188,6 @@ impl Drop for SendHpcon {
             unsafe { ClosePseudoConsole(self.val) };
         }
     }
-}
-
-/// Cast a `HANDLE` (`*mut c_void`) to `usize` for cross-thread capture.
-///
-/// # Safety
-///
-/// The cast creates no reference on the kernel object. Every holder of a copy
-/// must not outlive the owner's close; issue [#3] tracks the pipe pumps that
-/// currently violate this requirement.
-///
-/// [#3]: https://github.com/khiops/async-xpty/issues/3
-///
-#[inline(always)]
-fn handle_as_usize(h: HANDLE) -> usize {
-    h as usize
-}
-#[inline(always)]
-fn usize_as_handle(v: usize) -> HANDLE {
-    v as HANDLE
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -746,8 +730,7 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
         Y: cmd.size.rows as i16,
     };
     let mut hpc: HPCON = 0;
-    // flags=0: ConPTY blocks on DSR until reactive handler responds.
-    // ConPTY CONSUMES the response (doesn't pass to child).
+    // Standard ConPTY creation. Cursor inheritance is not requested.
     let hr = unsafe { CreatePseudoConsole(size, stdin_read.0, stdout_write.0, 0, &mut hpc) };
     if hr < S_OK {
         return Err(io::Error::from_raw_os_error(hr));
@@ -876,40 +859,45 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
         });
     }
 
-    // ── 10b. Initialize channel-backed I/O (at spawn time) ───────────────────
-    // Channels are created here so reader() and writer() return working types
-    // immediately — no extra setup call needed from the caller.
+    let (input_tx, stdout_rx, _input_task) = start_io_pumps(stdin_write, stdout_read);
 
+    Ok(WinPtyProcess {
+        hpc,
+        process_handle,
+        job_handle,
+        kill_tree_scope,
+        process_id: pi.dwProcessId,
+        output_rx: Arc::new(tokio::sync::Mutex::new(stdout_rx)),
+        input_tx,
+    })
+}
+
+type InputSender = tokio::sync::mpsc::Sender<Vec<u8>>;
+type OutputReceiver = tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>;
+
+fn start_io_pumps(
+    stdin_write: SendHandle,
+    stdout_read: SendHandle,
+) -> (InputSender, OutputReceiver, task::JoinHandle<()>) {
     // stdout channel: blocking reader thread → async consumer (bounded, 64)
     let (stdout_tx, stdout_rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(64);
     // stdin channel: async producer → blocking writer thread (bounded, 64)
     let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
 
-    // Convert HANDLEs to usize so the closures are Send + 'static.
-    // stdin_write is used by both the DSR-response path (inside the read loop)
-    // and the stdin write loop — two independent usize copies.
-    let stdout_read_usize = handle_as_usize(stdout_read.0);
-    let stdin_write_for_dsr = handle_as_usize(stdin_write.0);
-    let stdin_write_usize = handle_as_usize(stdin_write.0);
-
-    // Transfer ownership of the raw handles to the background threads.
-    // `forget` prevents the `SendHandle` Drop impl from closing them here.
-    // Each background thread closes its handle when its loop exits.
-    std::mem::forget(stdout_read);
-    std::mem::forget(stdin_write);
+    // Both pumps can use stdin. Keep it open until the last pump exits.
+    let stdin_write = Arc::new(stdin_write);
+    let stdin_write_for_dsr = Arc::clone(&stdin_write);
 
     // Background thread: read from stdout pipe, detect DSR, send chunks.
     task::spawn_blocking(move || {
-        // Do NOT write a pre-emptive DSR response.  With INHERIT_CURSOR,
-        // ConPTY does not block on DSR.  Writing \x1b[1;1R here pollutes
-        // the child's console input buffer and kills the shell.
+        // Respond only when a cursor query appears in the output stream.
 
         let mut buf = vec![0u8; 4096];
         loop {
             let mut bytes_read: u32 = 0;
             let ok = unsafe {
                 ReadFile(
-                    usize_as_handle(stdout_read_usize),
+                    stdout_read.raw(),
                     buf.as_mut_ptr(),
                     buf.len() as u32,
                     &mut bytes_read,
@@ -919,18 +907,16 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
             if ok == 0 || bytes_read == 0 {
                 let err = io::Error::last_os_error();
                 let _ = stdout_tx.blocking_send(Err(err));
-                unsafe { CloseHandle(usize_as_handle(stdout_read_usize)) };
                 break;
             }
             let chunk = buf[..bytes_read as usize].to_vec();
 
-            // Reactive DSR: with flags=0, ConPTY blocks until this response.
-            // ConPTY CONSUMES it (expected response) — NOT passed to child.
+            // A terminal application can request a cursor-position report.
             if contains_dsr(&chunk) {
                 let mut written: u32 = 0;
                 unsafe {
                     WriteFile(
-                        usize_as_handle(stdin_write_for_dsr),
+                        stdin_write_for_dsr.raw(),
                         DSR_RESPONSE.as_ptr(),
                         DSR_RESPONSE.len() as u32,
                         &mut written,
@@ -940,21 +926,20 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
             }
 
             if stdout_tx.blocking_send(Ok(chunk)).is_err() {
-                unsafe { CloseHandle(usize_as_handle(stdout_read_usize)) };
                 break;
             }
         }
     });
 
     // Background thread: receive from stdin channel, write to stdin pipe.
-    task::spawn_blocking(move || {
+    let input_task = task::spawn_blocking(move || {
         while let Some(data) = stdin_rx.blocking_recv() {
             let mut offset = 0usize;
             while offset < data.len() {
                 let mut written: u32 = 0;
                 let ok = unsafe {
                     WriteFile(
-                        usize_as_handle(stdin_write_usize),
+                        stdin_write.raw(),
                         data[offset..].as_ptr(),
                         (data.len() - offset) as u32,
                         &mut written,
@@ -967,19 +952,9 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
                 offset += written as usize;
             }
         }
-        // Channel closed — clean up the handle.
-        unsafe { CloseHandle(usize_as_handle(stdin_write_usize)) };
     });
 
-    Ok(WinPtyProcess {
-        hpc,
-        process_handle,
-        job_handle,
-        kill_tree_scope,
-        process_id: pi.dwProcessId,
-        output_rx: Arc::new(tokio::sync::Mutex::new(stdout_rx)),
-        input_tx: stdin_tx,
-    })
+    (stdin_tx, stdout_rx, input_task)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1034,6 +1009,9 @@ fn build_env_block(env: &std::collections::HashMap<String, String>) -> Vec<u16> 
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1043,7 +1021,84 @@ mod tests {
     use tokio::io::AsyncWrite;
     use tokio::sync::mpsc;
 
-    use super::WinPtyWriter;
+    use super::{start_io_pumps, CreatePipe, SendHandle, WinPtyWriter};
+
+    fn anonymous_pipe() -> (File, File) {
+        let mut reader = std::ptr::null_mut();
+        let mut writer = std::ptr::null_mut();
+        // SAFETY: CreatePipe initializes both distinct handles on success.
+        let opened = unsafe { CreatePipe(&mut reader, &mut writer, std::ptr::null(), 0) };
+        assert_ne!(opened, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: Each File takes ownership of one handle.
+        unsafe { (File::from_raw_handle(reader), File::from_raw_handle(writer)) }
+    }
+
+    #[test]
+    fn output_pump_answers_after_input_pump_closes() {
+        // Keep the entire test bounded, including blocking pipe calls and
+        // runtime shutdown if a pump stops making progress.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let (mut conpty_input, stdin) = anonymous_pipe();
+                    let (stdout, mut conpty_output) = anonymous_pipe();
+                    let (input, mut output, input_task) = start_io_pumps(
+                        SendHandle(stdin.into_raw_handle()),
+                        SendHandle(stdout.into_raw_handle()),
+                    );
+
+                    input.send(b"input".to_vec()).await.unwrap();
+                    let mut user_input = [0; 5];
+                    conpty_input.read_exact(&mut user_input).unwrap();
+                    assert_eq!(&user_input, b"input");
+                    drop(input);
+                    tokio::time::timeout(Duration::from_secs(2), input_task)
+                        .await
+                        .expect("input pump did not stop")
+                        .unwrap();
+
+                    conpty_output.write_all(b"\x1b[6n").unwrap();
+                    let query = tokio::time::timeout(Duration::from_secs(2), output.recv())
+                        .await
+                        .expect("output pump stalled")
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(query, b"\x1b[6n");
+                    drop(conpty_output);
+                    let _ = tokio::time::timeout(Duration::from_secs(2), output.recv())
+                        .await
+                        .expect("output pump did not finish");
+                    assert!(tokio::time::timeout(Duration::from_secs(2), output.recv())
+                        .await
+                        .expect("output pump did not close the channel")
+                        .is_none());
+
+                    let (response_tx, response_rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let mut response = Vec::new();
+                        let _ = response_tx
+                            .send(conpty_input.read_to_end(&mut response).map(|_| response));
+                    });
+                    let response = response_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("stdin handle remained open")
+                        .unwrap();
+                    assert_eq!(response, b"\x1b[1;1R", "cursor response went missing");
+                });
+                runtime.shutdown_timeout(Duration::from_secs(2));
+            });
+            let _ = done_tx.send(result);
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("pump test exceeded its deadline")
+            .expect("pump test panicked");
+    }
 
     /// Counts wake-ups. Each one asks the runtime to poll the task again.
     struct CountingWaker(AtomicUsize);
