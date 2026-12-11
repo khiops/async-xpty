@@ -1060,11 +1060,23 @@ mod tests {
             .unwrap();
         assert_eq!(query, b"\x1b[6n");
         drop(conpty_output);
-        let _ = output.recv().await;
-        assert!(output.recv().await.is_none());
+        let _ = tokio::time::timeout(Duration::from_secs(2), output.recv())
+            .await
+            .expect("output pump did not finish");
+        assert!(tokio::time::timeout(Duration::from_secs(2), output.recv())
+            .await
+            .expect("output pump did not close the channel")
+            .is_none());
 
-        let mut response = Vec::new();
-        conpty_input.read_to_end(&mut response).unwrap();
+        let (response_tx, response_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut response = Vec::new();
+            let _ = response_tx.send(conpty_input.read_to_end(&mut response).map(|_| response));
+        });
+        let response = response_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stdin handle remained open")
+            .unwrap();
         assert_eq!(response, b"\x1b[1;1R", "cursor response went missing");
     }
 
