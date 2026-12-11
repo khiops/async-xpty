@@ -1,28 +1,31 @@
 # async-xpty
 
 [![CI](https://github.com/khiops/async-xpty/actions/workflows/ci.yml/badge.svg)](https://github.com/khiops/async-xpty/actions/workflows/ci.yml)
-[![crates.io](https://img.shields.io/crates/v/async-xpty.svg)](https://crates.io/crates/async-xpty)
-[![docs.rs](https://docs.rs/async-xpty/badge.svg)](https://docs.rs/async-xpty)
 
-Cross-platform async PTY for [tokio](https://tokio.rs).
+Run a shell or another interactive program in a pseudo-terminal (PTY) from a
+Rust application using [Tokio](https://tokio.rs/). `async-xpty` powers the
+terminal agent in [Lasterm](https://github.com/khiops/lasterm).
 
-`async-xpty` provides an ergonomic, async-native interface for spawning processes
-inside a pseudo-terminal (PTY). It is built on top of tokio and targets:
+- Read and write terminal data through Tokio `AsyncRead` and `AsyncWrite`.
+- Resize the terminal, wait for the child, or terminate it. Use
+  `kill_tree_scope()` to check which processes `kill_tree()` can reach.
+- Use `openpty` on Linux and macOS, and ConPTY on Windows 10 version 1809 or
+  later. CI covers Linux, macOS, and Windows.
 
-- **Linux / macOS** (and other Unix families) via `openpty`
-- **Windows** via ConPTY (Windows 10 1809+)
+## Install
 
-The PTY master is exposed as tokio `AsyncRead` / `AsyncWrite` halves, with async
-`resize` and `wait`, synchronous `kill` and `kill_tree`, and a builder for
-spawning.
-
-## Quick start
+The crate is distributed through GitHub. Pin a commit in `Cargo.toml` to make
+the dependency reproducible.
 
 ```toml
 [dependencies]
-async-xpty = "0.1"
-tokio = { version = "1", features = ["full"] }
+async-xpty = { git = "https://github.com/khiops/async-xpty", rev = "5e781ea5e25b2103cddf15df2ece55535bde432e" }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread"] }
 ```
+
+## Quick start
+
+Start a short command in a PTY, read a chunk of its output, and wait for its exit.
 
 ```rust,no_run
 use async_xpty::CommandBuilder;
@@ -30,14 +33,19 @@ use tokio::io::AsyncReadExt;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let mut pty = CommandBuilder::new("/bin/sh")
+    #[cfg(unix)]
+    let command = CommandBuilder::new("/bin/sh")
         .arg("-c")
-        .arg("echo hello")
-        .size(80, 24)
-        .spawn()
-        .await?;
+        .arg("echo hello");
+    #[cfg(windows)]
+    let command = CommandBuilder::new("cmd.exe")
+        .arg("/d")
+        .arg("/c")
+        .arg("echo hello");
 
-    let mut buf = vec![0u8; 1024];
+    let mut pty = command.size(80, 24).spawn().await?;
+
+    let mut buf = [0; 1024];
     let n = pty.reader().read(&mut buf).await?;
     println!("{}", String::from_utf8_lossy(&buf[..n]));
 
@@ -49,11 +57,14 @@ async fn main() -> std::io::Result<()> {
 
 ## API overview
 
-- [`CommandBuilder`] — configure and `spawn()` a process attached to a PTY.
-- [`PtyProcess`] — the running child; `reader()`, `writer()`, `resize()`, `wait()`, `pid()`, `kill()`, `kill_tree()`, `kill_tree_scope()`.
-- [`PtyReader`] / [`PtyWriter`] — tokio `AsyncRead` / `AsyncWrite` halves over the PTY master.
-- [`PtySize`] — window dimensions (cols × rows).
-- [`ExitStatus`] — child exit code or terminating signal.
+- `CommandBuilder` configures and spawns a process attached to a PTY.
+- `PtyProcess` exposes `reader()`, `writer()`, `resize()`, `wait()`, `pid()`,
+  `kill()`, `kill_tree()`, and `kill_tree_scope()`.
+- `PtyReader` and `PtyWriter` implement Tokio's `AsyncRead` and `AsyncWrite`.
+- `PtySize` holds the number of columns and rows.
+- `ExitStatus` gives the child exit code or terminating signal.
+
+Run `cargo doc --no-deps --open` from a checkout for the full API reference.
 
 ## Platform notes
 
@@ -74,7 +85,12 @@ async fn main() -> std::io::Result<()> {
   against PID reuse. A successful group signal does not mean every member is
   gone, and descendants that call `setsid()` escape it. On Windows, `kill()`
   fails for an exited process.
-- **Windows** requires the ConPTY API (Windows 10 1809 / build 17763 or newer).
+- **Windows launch diagnostics** use the `async_xpty::windows::spawn` tracing
+  target. A warning records both native failures when the initial attempt and
+  the fallback fail. When the fallback succeeds, the first failure is logged at
+  debug level. The events include the failing steps and Windows error codes.
+- **macOS Ctrl+C** may fail to deliver `SIGINT` to the PTY child. See
+  [issue #1](https://github.com/khiops/async-xpty/issues/1).
 
 ## License
 
