@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Console::{
     STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
@@ -478,12 +478,12 @@ impl tokio::io::AsyncWrite for WinPtyWriter {
 /// Job containment is best-effort: Windows hosts may prohibit assigning a
 /// nested job. Callers can still use the PTY without it, with the resulting
 /// [`KillTreeScope`] exposing the narrower teardown guarantee.
-fn create_kill_on_close_job() -> Option<SendHandle> {
+fn create_kill_on_close_job() -> Result<SendHandle, LaunchFailure> {
     // SAFETY: null security attributes and name request default security and an
     // unnamed job, as documented by CreateJobObjectW.
     let job_handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if job_handle.is_null() {
-        return None;
+        return Err(LaunchFailure::last_os_error("CreateJobObjectW"));
     }
     let job_handle = SendHandle(job_handle);
     // SAFETY: zero initialization is valid for this POD Win32 structure; we
@@ -500,7 +500,24 @@ fn create_kill_on_close_job() -> Option<SendHandle> {
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         )
     };
-    (ok != 0).then_some(job_handle)
+    if ok == 0 {
+        return Err(LaunchFailure::last_os_error("SetInformationJobObject"));
+    }
+    Ok(job_handle)
+}
+
+struct LaunchFailure {
+    stage: &'static str,
+    error: io::Error,
+}
+
+impl LaunchFailure {
+    fn last_os_error(stage: &'static str) -> Self {
+        Self {
+            stage,
+            error: io::Error::last_os_error(),
+        }
+    }
 }
 
 /// Create a process with its pseudoconsole and, when supplied, a job list.
@@ -514,7 +531,7 @@ fn create_process_with_attributes(
     cwd: *const u16,
     environment: *const u16,
     create_flags: PROCESS_CREATION_FLAGS,
-) -> io::Result<PROCESS_INFORMATION> {
+) -> Result<PROCESS_INFORMATION, LaunchFailure> {
     let attribute_count = if job_handle.is_some() { 2 } else { 1 };
     // UpdateProcThreadAttribute retains job-list values until the attribute
     // list is destroyed, so this backing storage must outlive both
@@ -539,7 +556,9 @@ fn create_process_with_attributes(
         InitializeProcThreadAttributeList(attr_list, attribute_count, 0, &mut attr_list_size)
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(LaunchFailure::last_os_error(
+            "InitializeProcThreadAttributeList",
+        ));
     }
 
     // Pass the HPCON value as a pointer (not a pointer to its storage), as
@@ -558,7 +577,7 @@ fn create_process_with_attributes(
         )
     };
     if pseudoconsole_ok == 0 {
-        let error = io::Error::last_os_error();
+        let error = LaunchFailure::last_os_error("UpdateProcThreadAttribute(pseudoconsole)");
         // SAFETY: `attr_list` was initialized successfully above.
         unsafe { DeleteProcThreadAttributeList(attr_list) };
         return Err(error);
@@ -583,7 +602,7 @@ fn create_process_with_attributes(
             )
         };
         if job_ok == 0 {
-            let error = io::Error::last_os_error();
+            let error = LaunchFailure::last_os_error("UpdateProcThreadAttribute(job_list)");
             // SAFETY: `attr_list` was initialized successfully above.
             unsafe { DeleteProcThreadAttributeList(attr_list) };
             return Err(error);
@@ -621,7 +640,7 @@ fn create_process_with_attributes(
         )
     };
     let result = if ok == 0 {
-        Err(io::Error::last_os_error())
+        Err(LaunchFailure::last_os_error("CreateProcessW"))
     } else {
         Ok(pi)
     };
@@ -629,6 +648,41 @@ fn create_process_with_attributes(
     // returned, so it is no longer used.
     unsafe { DeleteProcThreadAttributeList(attr_list) };
     result
+}
+
+fn report_retry(
+    contained: LaunchFailure,
+    retry: Result<PROCESS_INFORMATION, LaunchFailure>,
+) -> io::Result<PROCESS_INFORMATION> {
+    let contained_os_error = contained.error.raw_os_error();
+    match retry {
+        Ok(process) => {
+            tracing::debug!(
+                target: "async_xpty::windows::spawn",
+                contained_stage = contained.stage,
+                contained_os_error,
+                "ConPTY process creation succeeded without a job"
+            );
+            Ok(process)
+        }
+        Err(fallback) => {
+            // SAFETY: the pseudo-handle refers to this process, and the output
+            // is writable. Query only after saving both launch errors.
+            let mut in_job = 0;
+            let queried =
+                unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) };
+            tracing::warn!(
+                target: "async_xpty::windows::spawn",
+                contained_stage = contained.stage,
+                contained_os_error,
+                fallback_stage = fallback.stage,
+                fallback_os_error = fallback.error.raw_os_error(),
+                launcher_in_job = (queried != 0).then_some(in_job != 0),
+                "ConPTY process creation failed after retry without a job"
+            );
+            Err(fallback.error)
+        }
+    }
 }
 
 /// Spawn a command in a new ConPTY. Called by [`CommandBuilder::spawn`].
@@ -788,13 +842,21 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
     };
     let containment_job = create_kill_on_close_job();
     let (pi, job_handle, kill_tree_scope) = match containment_job {
-        Some(job_handle) => match create_process(Some(job_handle.0)) {
+        Ok(job_handle) => match create_process(Some(job_handle.0)) {
             Ok(pi) => (pi, Some(job_handle), KillTreeScope::WholeTree),
             // A host job can reject nesting. Retry the actual spawn without a
             // job instead of attempting to predict that policy in advance.
-            Err(_) => (create_process(None)?, None, KillTreeScope::DirectProcess),
+            Err(error) => (
+                report_retry(error, create_process(None))?,
+                None,
+                KillTreeScope::DirectProcess,
+            ),
         },
-        None => (create_process(None)?, None, KillTreeScope::DirectProcess),
+        Err(error) => (
+            report_retry(error, create_process(None))?,
+            None,
+            KillTreeScope::DirectProcess,
+        ),
     };
 
     // SAFETY: CreateProcessW returned this thread handle, which is no longer
