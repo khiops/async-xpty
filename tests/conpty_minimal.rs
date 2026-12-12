@@ -96,3 +96,71 @@ async fn conpty_writer_reaches_shell() {
         String::from_utf8_lossy(&output)
     );
 }
+
+#[cfg(windows)]
+async fn exit_before_first_wait(cancel_first: bool) {
+    use async_xpty::CommandBuilder;
+    use std::io;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{timeout, Duration};
+
+    let mut process = CommandBuilder::new("cmd.exe")
+        .arg("/k")
+        .spawn()
+        .await
+        .expect("spawn test shell");
+    let outcome: io::Result<_> = async {
+        if cancel_first
+            && timeout(Duration::from_millis(40), process.wait())
+                .await
+                .is_ok()
+        {
+            return Err(io::Error::other("test shell exited before cancellation"));
+        }
+
+        let mut writer = process.writer();
+        timeout(Duration::from_secs(2), writer.write_all(b"exit 23\r\n"))
+            .await
+            .map_err(io::Error::other)??;
+        let mut reader = process.reader();
+        timeout(Duration::from_secs(5), async {
+            let mut chunk = [0; 1024];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) => return Ok::<(), io::Error>(()),
+                    Err(error) if error.raw_os_error() == Some(109) => {
+                        // Closing ConPTY can end the output pipe with ERROR_BROKEN_PIPE.
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+
+        timeout(Duration::from_secs(1), process.wait())
+            .await
+            .map_err(io::Error::other)?
+    }
+    .await;
+    if outcome.is_err() {
+        process.kill_tree().ok();
+        timeout(Duration::from_secs(5), process.wait()).await.ok();
+    }
+    let status = outcome.expect("first wait after exit failed");
+    assert_eq!(status.code(), Some(23));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn first_wait_after_exit_observes_status() {
+    exit_before_first_wait(false).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn first_wait_after_cancel_and_exit_observes_status() {
+    exit_before_first_wait(true).await;
+}
