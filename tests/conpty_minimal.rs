@@ -247,7 +247,7 @@ async fn resize_changes_child_console_columns_and_rows() {
         text.lines()
             .filter_map(|line| {
                 let digits: String = line
-                    .split_once(':')?
+                    .rsplit_once(':')?
                     .1
                     .trim_start()
                     .chars()
@@ -361,4 +361,27 @@ async fn first_wait_after_exit_observes_status() {
 #[tokio::test]
 async fn first_wait_after_cancel_and_exit_observes_status() {
     exit_before_first_wait(true).await;
+}
+
+#[cfg(windows)]
+#[test]
+fn exit_status_reports_code_and_signal() {
+    use async_xpty::ExitStatus;
+
+    let success = ExitStatus::from_code(0);
+    assert_eq!(success.code(), Some(0));
+    assert_eq!(success.signal(), None);
+    assert!(success.success());
+    assert_eq!(success.to_string(), "exit code 0");
+
+    let failure = ExitStatus::from_code(23);
+    assert_eq!(failure.code(), Some(23));
+    assert!(!failure.success());
+    assert_eq!(failure.to_string(), "exit code 23");
+
+    let signal = ExitStatus::from_signal(9);
+    assert_eq!(signal.code(), None);
+    assert_eq!(signal.signal(), Some(9));
+    assert!(!signal.success());
+    assert_eq!(signal.to_string(), "signal 9");
 }
