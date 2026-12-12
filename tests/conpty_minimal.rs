@@ -156,6 +156,68 @@ async fn builder_applies_arguments_environment_and_initial_size() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn cleared_environment_still_launches_with_explicit_values() {
+    use async_xpty::CommandBuilder;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration};
+
+    let mut process = CommandBuilder::new("cmd.exe")
+        .args([
+            "/d",
+            "/q",
+            "/c",
+            "if defined USERNAME (echo XPTY_INHERITED) else echo XPTY_CLEARED&echo %XPTY_EXPLICIT%",
+        ])
+        .env_clear()
+        .env("XPTY_EXPLICIT", "XPTY_PRESENT")
+        .spawn()
+        .await
+        .expect("launch with a cleared environment");
+    let mut output = Vec::new();
+    let read_result = timeout(
+        Duration::from_secs(8),
+        process.reader().read_to_end(&mut output),
+    )
+    .await;
+    let read_ok = matches!(&read_result, Ok(Ok(_)))
+        || matches!(&read_result, Ok(Err(error)) if error.raw_os_error() == Some(109));
+    if !read_ok {
+        process.kill_tree().ok();
+    }
+    assert!(read_ok, "cleared-environment read failed: {read_result:?}");
+    let status = process
+        .wait()
+        .await
+        .expect("wait for cleared-environment child");
+    assert_eq!(status.code(), Some(0));
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains("XPTY_CLEARED"), "{text}");
+    assert!(text.contains("XPTY_PRESENT"), "{text}");
+    assert!(!text.contains("XPTY_INHERITED"), "{text}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn nonexistent_working_directory_returns_native_launch_error() {
+    use async_xpty::CommandBuilder;
+
+    let missing = std::env::temp_dir().join(format!(
+        "async-xpty-missing-directory-{}",
+        std::process::id()
+    ));
+    assert!(!missing.exists(), "fixture directory unexpectedly exists");
+    let error = CommandBuilder::new("cmd.exe")
+        .args(["/d", "/c", "exit 0"])
+        .current_dir(missing)
+        .spawn()
+        .await
+        .err()
+        .expect("spawn should refuse a missing working directory");
+    assert_eq!(error.raw_os_error(), Some(267));
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn resize_changes_child_console_columns_and_rows() {
     use async_xpty::{CommandBuilder, PtyReader, PtySize};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
