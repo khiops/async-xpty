@@ -141,38 +141,19 @@ async fn test_spawn_nonexistent() {
     assert!(result.is_err(), "expected error for non-existent program");
 }
 
-/// SC-07: Ctrl+C (SIGINT via ETX byte) terminates the child.
+/// SC-07: Ctrl+C (SIGINT via ETX byte) terminates the foreground child.
 ///
 /// Validates that `TIOCSCTTY` was called so the PTY master is the controlling
 /// terminal of the child's process group. Without it, `\x03` would be passed
 /// as literal data rather than generating SIGINT.
 #[tokio::test]
 async fn test_ctrl_c_signal() {
-    let mut pty = CommandBuilder::new("/bin/sh")
-        .arg("-c")
-        .arg("ps -o pid,pgid,tpgid,command -p $$; stty -a; echo READY; sleep 60")
+    let mut pty = CommandBuilder::new("/bin/sleep")
+        .arg("60")
         .spawn()
         .await
         .unwrap();
-
-    let mut reader = pty.reader();
-    let mut diagnostic = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !diagnostic.windows(5).any(|window| window == b"READY") {
-            let mut chunk = [0; 2048];
-            let n = reader.read(&mut chunk).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            diagnostic.extend_from_slice(&chunk[..n]);
-        }
-    })
-    .await
-    .expect("shell did not print diagnostics");
-    eprintln!("PTY_DIAGNOSTIC {}", String::from_utf8_lossy(&diagnostic));
-
-    // Wait for the shell (and sleep) to be running
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     let mut writer = pty.writer();
     writer.write_all(b"\x03").await.unwrap();
@@ -188,12 +169,7 @@ async fn test_ctrl_c_signal() {
         .expect("wait timed out after Ctrl+C")
         .expect("wait error");
 
-    // The shell or sleep should have been interrupted — either a signal or
-    // a non-zero exit code is acceptable.
-    assert!(
-        status.code().is_some() || status.signal().is_some(),
-        "expected exit via code or signal after Ctrl+C, got nothing"
-    );
+    assert_eq!(status.signal(), Some(libc::SIGINT));
 }
 
 /// Verify `env_clear` strips inherited environment variables.
