@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::io;
 use std::io::{Read, Write};
 use std::os::windows::io::{FromRawHandle, IntoRawHandle};
 use std::pin::Pin;
@@ -7,12 +8,195 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    start_io_pumps, wait_for_published_exit, CreatePipe, SendHandle, SharedExit, WinPtyWriter,
+    start_io_pumps, wait_for_published_exit, CreatePipe, OutputState, SendHandle, SharedExit,
+    WinPtyProcess, WinPtyReader, WinPtyWriter,
 };
+
+struct ControlledProcess(WinPtyProcess);
+
+impl ControlledProcess {
+    fn reader(&self) -> WinPtyReader {
+        self.0.reader()
+    }
+}
+
+impl Drop for ControlledProcess {
+    fn drop(&mut self) {
+        self.0.kill_tree().ok();
+    }
+}
+
+async fn controlled_process() -> (ControlledProcess, mpsc::Sender<io::Result<Vec<u8>>>) {
+    let mut process = super::spawn(crate::CommandBuilder::new("cmd.exe").arg("/k"))
+        .await
+        .expect("spawn test shell");
+    let (sender, receiver) = mpsc::channel(4);
+    process.output_rx = Arc::new(tokio::sync::Mutex::new(OutputState {
+        rx: receiver,
+        leftover: Vec::new(),
+        leftover_offset: 0,
+    }));
+    (ControlledProcess(process), sender)
+}
+
+#[test]
+fn reader_handles_remain_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<WinPtyReader>();
+    assert_send::<crate::PtyReader>();
+}
+
+#[tokio::test]
+async fn replacing_reader_preserves_known_chunk_once() {
+    let (process, sender) = controlled_process().await;
+    sender.send(Ok(b"XPTY_READER_TAIL".to_vec())).await.unwrap();
+    drop(sender);
+
+    let mut first = process.reader();
+    let mut prefix = [0u8; 1];
+    first.read_exact(&mut prefix).await.unwrap();
+    assert_eq!(&prefix, b"X");
+    drop(first);
+
+    let mut replacement = process.reader();
+    let mut remainder = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        replacement.read_to_end(&mut remainder),
+    )
+    .await
+    .expect("replacement reader timed out")
+    .expect("replacement reader failed");
+    assert_eq!(remainder, b"PTY_READER_TAIL");
+}
+
+#[tokio::test]
+async fn retained_reader_drains_known_chunk_without_replay() {
+    let (process, sender) = controlled_process().await;
+    sender.send(Ok(b"ABCD".to_vec())).await.unwrap();
+    drop(sender);
+
+    let mut reader = process.reader();
+    let mut output = Vec::new();
+    for _ in 0..4 {
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte).await.unwrap();
+        output.push(byte[0]);
+    }
+    assert_eq!(output, b"ABCD");
+    let mut next = [0u8; 1];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), reader.read(&mut next))
+            .await
+            .expect("EOF timed out")
+            .expect("EOF failed"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn live_readers_share_tail_before_next_chunk() {
+    let (process, sender) = controlled_process().await;
+    sender.send(Ok(b"A\x1b[3".to_vec())).await.unwrap();
+    sender.send(Ok(b"1m\xff".to_vec())).await.unwrap();
+    drop(sender);
+
+    let mut first = process.reader();
+    let mut second = process.reader();
+    let mut byte = [0u8; 1];
+    first.read_exact(&mut byte).await.unwrap();
+    assert_eq!(&byte, b"A");
+    second.read_exact(&mut byte).await.unwrap();
+    assert_eq!(&byte, b"\x1b");
+    first.read_exact(&mut byte).await.unwrap();
+    assert_eq!(&byte, b"[");
+    second.read_exact(&mut byte).await.unwrap();
+    assert_eq!(&byte, b"3");
+    let mut next = [0u8; 3];
+    first.read_exact(&mut next).await.unwrap();
+    assert_eq!(&next, b"1m\xff");
+}
+
+#[tokio::test]
+async fn replacement_drains_tail_before_native_error_and_eof() {
+    let (process, sender) = controlled_process().await;
+    sender.send(Ok(b"AB".to_vec())).await.unwrap();
+    sender
+        .send(Err(io::Error::from_raw_os_error(5)))
+        .await
+        .unwrap();
+    drop(sender);
+
+    let mut first = process.reader();
+    let mut byte = [0u8; 1];
+    first.read_exact(&mut byte).await.unwrap();
+    assert_eq!(&byte, b"A");
+    drop(first);
+    let mut replacement = process.reader();
+    replacement.read_exact(&mut byte).await.unwrap();
+    assert_eq!(&byte, b"B");
+    assert_eq!(
+        replacement
+            .read(&mut byte)
+            .await
+            .unwrap_err()
+            .raw_os_error(),
+        Some(5)
+    );
+    assert_eq!(replacement.read(&mut byte).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn reader_drains_accepted_bytes_after_process_owner_drops() {
+    let (process, sender) = controlled_process().await;
+    sender.send(Ok(b"AB".to_vec())).await.unwrap();
+    sender.send(Ok(b"CD".to_vec())).await.unwrap();
+    drop(sender);
+
+    let mut reader = process.reader();
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"A");
+    drop(process);
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut rest))
+        .await
+        .expect("reader outlived process but did not finish")
+        .expect("reader failed after process dropped");
+    assert_eq!(rest, b"BCD");
+}
+
+#[tokio::test]
+async fn abandoned_pending_reader_does_not_hold_output_state() {
+    let (process, sender) = controlled_process().await;
+    let mut first = process.reader();
+    let mut second = process.reader();
+    let first_wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let second_wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let first_waker = Waker::from(Arc::clone(&first_wakes));
+    let second_waker = Waker::from(Arc::clone(&second_wakes));
+    let mut first_context = Context::from_waker(&first_waker);
+    let mut second_context = Context::from_waker(&second_waker);
+    let mut first_byte = [0u8; 1];
+    let mut second_byte = [0u8; 1];
+    assert!(Pin::new(&mut first)
+        .poll_read(&mut first_context, &mut ReadBuf::new(&mut first_byte))
+        .is_pending());
+    assert!(Pin::new(&mut second)
+        .poll_read(&mut second_context, &mut ReadBuf::new(&mut second_byte))
+        .is_pending());
+    sender.send(Ok(b"Z".to_vec())).await.unwrap();
+    assert!(second_wakes.0.load(Ordering::SeqCst) > 0);
+    let mut read_buf = ReadBuf::new(&mut second_byte);
+    assert!(Pin::new(&mut second)
+        .poll_read(&mut second_context, &mut read_buf)
+        .is_ready());
+    assert_eq!(read_buf.filled(), b"Z");
+}
 
 #[tokio::test]
 async fn closed_exit_channel_returns_error() {

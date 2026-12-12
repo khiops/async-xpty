@@ -164,7 +164,8 @@ impl PtyProcess {
     /// Returns an [`AsyncRead`](tokio::io::AsyncRead) half that reads from the
     /// PTY master.
     ///
-    /// Multiple calls return independent reader handles backed by the same fd.
+    /// Multiple calls return reader handles for the same output stream. Bytes
+    /// consumed by one handle are not replayed to the others.
     pub fn reader(&self) -> PtyReader {
         PtyReader {
             inner: self.inner.reader(),
@@ -227,7 +228,7 @@ impl PtyProcess {
     }
 }
 
-/// Async reader for the PTY master fd.
+/// Async reader for the PTY output stream.
 ///
 /// Implements [`tokio::io::AsyncRead`].
 pub struct PtyReader {
@@ -257,7 +258,7 @@ impl tokio::io::AsyncRead for PtyReader {
     }
 }
 
-/// Async writer for the PTY master fd (child stdin).
+/// Async writer for the PTY input stream (child stdin).
 ///
 /// Implements [`tokio::io::AsyncWrite`].
 pub struct PtyWriter {

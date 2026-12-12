@@ -244,8 +244,8 @@ pub struct WinPtyProcess {
     kill_tree_scope: KillTreeScope,
     /// The child process ID.
     process_id: u32,
-    /// Shared receiver so `reader()` can be called multiple times.
-    output_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>>>,
+    /// Shared output state so `reader()` can be called multiple times.
+    output_rx: Arc<tokio::sync::Mutex<OutputState>>,
     /// Cloneable sender for the stdin channel.
     input_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 }
@@ -255,12 +255,11 @@ impl WinPtyProcess {
     ///
     /// Backed by a background `spawn_blocking` thread started at spawn time
     /// that pumps bytes from the ConPTY stdout pipe into a tokio mpsc channel.
-    /// Multiple callers share the channel via `Arc<Mutex<Receiver>>`.
+    /// Multiple callers consume one output stream. Unread bytes from a
+    /// received chunk remain available when a reader is replaced.
     pub fn reader(&self) -> WinPtyReader {
         WinPtyReader {
-            rx: Arc::clone(&self.output_rx),
-            leftover: Vec::new(),
-            leftover_offset: 0,
+            state: Arc::clone(&self.output_rx),
         }
     }
 
@@ -356,10 +355,14 @@ impl WinPtyProcess {
 /// Async reader for the ConPTY child's stdout.
 ///
 /// Backed by a tokio mpsc channel pumped by a `spawn_blocking` thread.
-/// The receiver is wrapped in `Arc<Mutex<...>>` so multiple `WinPtyReader`
-/// instances share the same underlying channel.
+/// Multiple handles consume one output stream, including unread bytes from a
+/// chunk already received by another handle.
 pub struct WinPtyReader {
-    rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>>>,
+    state: Arc<tokio::sync::Mutex<OutputState>>,
+}
+
+struct OutputState {
+    rx: tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
     /// Leftover bytes from a previous chunk that didn't fit in the caller's buf.
     leftover: Vec<u8>,
     /// Read cursor into `leftover`.
@@ -368,40 +371,34 @@ pub struct WinPtyReader {
 
 impl tokio::io::AsyncRead for WinPtyReader {
     fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        // Drain leftover bytes from a previous large chunk first.
-        if self.leftover_offset < self.leftover.len() {
-            let available = &self.leftover[self.leftover_offset..];
-            let n = available.len().min(buf.remaining());
-            buf.put_slice(&available[..n]);
-            self.leftover_offset += n;
-            if self.leftover_offset >= self.leftover.len() {
-                self.leftover.clear();
-                self.leftover_offset = 0;
-            }
-            return std::task::Poll::Ready(Ok(()));
-        }
-
-        // Try to lock the shared receiver without blocking. If another
-        // concurrent poll_read holds the lock, wake immediately and return Pending.
-        let mut guard = match self.rx.try_lock() {
-            Ok(g) => g,
+        // Keep the channel and its unread tail under the same lock. Another
+        // reader must not take a later chunk before this tail is published.
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
             Err(_) => {
                 cx.waker().wake_by_ref();
                 return std::task::Poll::Pending;
             }
         };
 
-        // Poll the channel for the next chunk.
-        let poll_result = guard.poll_recv(cx);
-        // Drop the guard before any mutation of `self` to avoid the
-        // immutable-borrow-while-mutably-borrowed conflict on Pin<&mut Self>.
-        drop(guard);
+        if state.leftover_offset < state.leftover.len() {
+            let available = &state.leftover[state.leftover_offset..];
+            let n = available.len().min(buf.remaining());
+            buf.put_slice(&available[..n]);
+            state.leftover_offset += n;
+            if state.leftover_offset >= state.leftover.len() {
+                state.leftover.clear();
+                state.leftover_offset = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
 
-        match poll_result {
+        // Poll the channel for the next chunk.
+        match state.rx.poll_recv(cx) {
             std::task::Poll::Pending => std::task::Poll::Pending,
             std::task::Poll::Ready(None) => {
                 // Channel closed — EOF.
@@ -413,8 +410,8 @@ impl tokio::io::AsyncRead for WinPtyReader {
                 buf.put_slice(&chunk[..n]);
                 if n < chunk.len() {
                     // Store the excess bytes for the next poll_read call.
-                    self.leftover = chunk;
-                    self.leftover_offset = n;
+                    state.leftover = chunk;
+                    state.leftover_offset = n;
                 }
                 std::task::Poll::Ready(Ok(()))
             }
@@ -900,7 +897,11 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
         job_handle,
         kill_tree_scope,
         process_id: pi.dwProcessId,
-        output_rx: Arc::new(tokio::sync::Mutex::new(stdout_rx)),
+        output_rx: Arc::new(tokio::sync::Mutex::new(OutputState {
+            rx: stdout_rx,
+            leftover: Vec::new(),
+            leftover_offset: 0,
+        })),
         input_tx,
     })
 }

@@ -98,6 +98,77 @@ async fn conpty_writer_reaches_shell() {
 }
 
 #[cfg(windows)]
+#[tokio::test]
+async fn replacing_reader_preserves_unread_output() {
+    use async_xpty::CommandBuilder;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration};
+
+    let mut process = CommandBuilder::new("cmd.exe")
+        .args(["/d", "/q", "/c", "echo XPTY_READER_REPLACEMENT_24"])
+        .spawn()
+        .await
+        .expect("spawn test shell");
+    let mut first = process.reader();
+    let mut prefix = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let mut byte = [0u8; 1];
+            let count = first.read(&mut byte).await.expect("first read failed");
+            assert_eq!(count, 1, "output ended before the marker");
+            prefix.push(byte[0]);
+            if byte[0] == b'X' {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("first read timed out");
+    drop(first);
+
+    let mut replacement = process.reader();
+    let mut remaining = Vec::new();
+    let result = timeout(Duration::from_secs(5), async {
+        let mut chunk = [0u8; 1024];
+        loop {
+            match replacement.read(&mut chunk).await {
+                Ok(0) => return Ok::<(), std::io::Error>(()),
+                Ok(count) => remaining.extend_from_slice(&chunk[..count]),
+                Err(error) if error.raw_os_error() == Some(109) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        process.kill_tree().ok();
+    }
+    result
+        .expect("replacement read timed out")
+        .expect("replacement read failed");
+    timeout(Duration::from_secs(5), process.wait())
+        .await
+        .expect("test shell did not exit")
+        .expect("failed to wait for test shell");
+
+    let mut combined = prefix;
+    combined.extend_from_slice(&remaining);
+    assert!(
+        remaining.starts_with(b"PTY_READER_REPLACEMENT_24"),
+        "replacement reader lost the marker suffix: {:?}",
+        String::from_utf8_lossy(&combined)
+    );
+    assert_eq!(
+        combined
+            .windows(b"XPTY_READER_REPLACEMENT_24".len())
+            .filter(|part| *part == b"XPTY_READER_REPLACEMENT_24")
+            .count(),
+        1,
+        "replacement reader replayed or lost the marker"
+    );
+}
+
+#[cfg(windows)]
 async fn exit_before_first_wait(cancel_first: bool) {
     use async_xpty::CommandBuilder;
     use std::io;
