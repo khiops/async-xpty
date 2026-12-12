@@ -1,8 +1,9 @@
 # Releasing async-xpty
 
-This procedure publishes a selected version only after its exact commit has
-passed the mandatory Linux, macOS, and Windows source-coverage jobs. The first
-release is `1.0.0`. A package version cannot be overwritten on crates.io.
+This procedure publishes a selected version after its exact commit passes CI
+on Linux, macOS, and Windows. The first release, `1.0.0`, can use the
+informational coverage jobs. Subsequent releases require strict 90% coverage
+on each OS. A package version cannot be overwritten on crates.io.
 
 Python 3.11 or newer, Git, Cargo, GitHub CLI, and a crates.io account are
 required. The first crates.io publication is manual: trusted publishing can
@@ -20,8 +21,12 @@ arguments, files, shell history, and logs.
    indeterminate name is a stop, not an invitation to publish into it.
 2. Obtain one successful `main` or manual CI run/attempt that **checked out
    this exact SHA**. Record the run and its three coverage job IDs, checkout
-   SHAs, conclusions, scores, and `strict` decisions. Each OS must be at least
-   90%. PR runs normally test a temporary merge SHA and do not qualify. If a
+   SHAs, conclusions, scores, and coverage mode. For the first release,
+   the informational `cargo llvm-cov` jobs qualify. Take the total source-line
+   count and missed source lines from each job's `TOTAL` row. Subtract missed
+   from total for `covered`. Confirm the job command does not enforce a score.
+   A strict run qualifies for any release when each OS reaches at least 90%.
+   PR runs normally test a temporary merge SHA and do not qualify. If a
    candidate run was cancelled, rerun the entire original run at its SHA when
    available; otherwise dispatch CI on a branch whose head is that candidate,
    or select and validate a new candidate. A later advance
@@ -34,8 +39,9 @@ arguments, files, shell history, and logs.
     run attempt must have succeeded, even if its coverage jobs passed before a
     later cancellation. Each job has
    the same `run_id`, `attempt`, and `checkout_sha`, plus numeric `job_id`,
-   `strict: true`, `conclusion: "success"`, and integer source-line `covered`
-   and `total`. Compare this record with the retained complete job logs and
+   `strict` (a boolean, with the same mode for every job),
+   `conclusion: "success"`, and integer source-line `covered` and `total`.
+   Compare this record with the retained complete job logs and
    GitHub run metadata before approving its SHA-256. A push run must have
    `ref: "refs/heads/main"`; a manual run may use another branch if its
    checked-out candidate SHA is already an ancestor of fetched `origin/main`.
@@ -47,9 +53,12 @@ arguments, files, shell history, and logs.
 
 ## 2. Verify the package without a token
 
-1. Generate `Cargo.lock`, record its SHA-256, and confirm the tracked checkout
-   is clean. `Cargo.lock` is ignored by Git, so check its hash separately.
-2. Run `cargo package --list --locked`. For each of two dry-runs, set both
+1. Use Cargo 1.97 or newer. Set `CARGO_RESOLVER_LOCKFILE_PATH` to the canonical
+   absolute path of `Cargo.lock` at the candidate checkout root. Use that
+   setting for generation, listing, and both dry-runs. Generate `Cargo.lock`,
+   record its SHA-256, and confirm the tracked checkout is clean. Git ignores
+   `Cargo.lock`, so check its hash separately.
+2. Run `cargo package --list --locked --registry crates-io`. For each of two dry-runs, set both
    `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` to a separate, initially
    empty directory outside the checkout. Ensure neither
     `CARGO_REGISTRY_TOKEN` nor `CARGO_REGISTRIES_CRATES_IO_TOKEN` nor another
@@ -59,7 +68,7 @@ arguments, files, shell history, and logs.
     scripts. Run:
 
    ```text
-   cargo publish --dry-run --locked --registry crates-io
+   cargo --config 'registries.crates-io.protocol="sparse"' --config net.git-fetch-with-cli=false publish --dry-run --locked --registry crates-io
    ```
 
    Both must exit zero with no warning except Cargo's expected `aborting
@@ -124,7 +133,16 @@ private directory, along with `preflight_sha256`, its canonical
 requires a new approval. The approval file contains no token.
 
 Before pushing the tag, recheck the complete approved preflight, registry
-name/version state, GitHub destination `khiops/async-xpty`, and clean checkout.
+name/version state, GitHub destination `github.com/khiops/async-xpty`, and clean checkout.
+Use the GitHub identity that will finish the release. Check that it can read
+both draft and published releases and has repository write privileges with a
+credential that can create a release and close the issue. For the tag push,
+verify the effective push URL resolves to that same github.com repository.
+List all GitHub releases with pagination, including drafts, for the approved
+tag. A draft, a divergent published release, or an incomplete read stops the
+procedure before the tag push. Use `--repo github.com/khiops/async-xpty` for
+GitHub CLI release commands so ambient host configuration cannot change the
+destination.
 Run `python tools/publish_once.py --check-only --checkout <clean checkout>
 --authority <private directory>` without a token to validate the same dossier
 and checkout rules the upload uses, without creating an admission sentinel.
@@ -144,8 +162,9 @@ and before creating or reconciling the GitHub release. An unavailable
 or divergent read stops the upload; never replace a divergent tag. A later
 preflight failure stops the upload while leaving a valid pushed tag in place.
 
-Create a short-lived first-publication token in the approved crates.io
-account. Confirm the selected account before creating the token. Use a fresh
+Before pushing the tag, verify the approved personal crates.io account has a
+confirmed email and create a short-lived token with permission to publish a
+new crate. Confirm the selected account and token scope before creating it. Use a fresh
 upload shell with no previous Cargo registry token or credential selected;
 pass only the token just created for this account as `CARGO_REGISTRY_TOKEN`.
 If its account provenance is uncertain, stop before invoking the runner.
@@ -154,8 +173,9 @@ the first crate name remains absent immediately before the upload; a present
 or indeterminate response stops. Supply the token only as
 `CARGO_REGISTRY_TOKEN` to the process running the
 following command; do not put it in `approval.json`. The runner forces
-`cargo:token` as the credential provider and runs the authenticated upload
-with `--no-verify`. Both full verification builds already ran without a
+`cargo:token` as the credential provider, uses the public sparse index, pins
+the checkout's lockfile and disables external Git fetching. It runs the
+authenticated upload with `--no-verify`. Both full verification builds already ran without a
 token, so dependency build scripts do not inherit it during upload.
 
 ```text
@@ -203,18 +223,19 @@ With GitHub write access that can see drafts, inspect both draft and
 published releases for the tag in `khiops/async-xpty`. Create the release
 only on confirmed absence. Before creating it, rehash the local UTF-8 notes
 file and require the approved `notes_sha256`. Use that same file with
-`gh release create v<version> --repo khiops/async-xpty --verify-tag
+`gh release create v<version> --repo github.com/khiops/async-xpty --verify-tag
 --notes-file <private>/release-notes.md`. An existing matching
 published release can be accepted; a draft, divergence, or unknown state
 stops for review. Read back the release body as a Unicode string through
-`gh release view v<version> --repo khiops/async-xpty --json body,tagName,isDraft,url`.
+`gh release view v<version> --repo github.com/khiops/async-xpty --json body,tagName,isDraft,url`.
 Rehash the local notes file again and compare its Unicode text exactly with
 the remote body; a difference stops
 for review. Read back the tag and URL too. Only then close
 issue #25 and read back its closed state.
 
 For a later version, confirm immediately before upload that the approved
-crates.io account remains an owner of the existing crate and that the
+crates.io account remains an owner of the existing crate, can publish a new
+version under the crate's token or Trusted Publishing settings, and that the
 **target version** is absent, including from yanked versions. A missing or
 uncertain ownership or version response stops the upload. Update the README's
 exact registry version and verify

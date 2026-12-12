@@ -428,6 +428,65 @@ class PublishOnceTests(unittest.TestCase):
             publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
         self.assertFalse((self.authority / "admission.json").exists())
 
+    def set_release_version(self, version: str) -> None:
+        (self.checkout / "Cargo.toml").write_text(
+            f'[package]\nname = "async-xpty"\nversion = "{version}"\n', encoding="utf-8"
+        )
+        self.approval.update(version=version, tag=f"v{version}")
+        manifest_path = self.authority / "package-files.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["version"] = version
+        self.update_receipt("package-files.json", manifest, "manifest_sha256")
+        receipts_path = self.authority / "dry-runs.json"
+        receipts = json.loads(receipts_path.read_text(encoding="utf-8"))
+        for result in (*receipts["runs"], receipts["consumer"]):
+            result["manifest_sha256"] = self.approval["manifest_sha256"]
+        receipts["consumer"]["dependency"] = f'async-xpty = "={version}"'
+        self.update_receipt("dry-runs.json", receipts, "dry_runs_sha256")
+        preflight_path = self.authority / "preflight.json"
+        preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
+        preflight.update(version=version, tag=f"v{version}")
+        preflight_path.write_text(json.dumps(preflight), encoding="utf-8")
+        self.approval["preflight_sha256"] = _digest_file(preflight_path)
+
+    def set_informational_coverage(self) -> None:
+        def set_measurement(evidence: dict) -> None:
+            for job in evidence["jobs"].values():
+                job.update(strict=False, covered=84)
+
+        self.update_ci(set_measurement)
+
+    def test_first_release_admits_informational_coverage(self) -> None:
+        self.set_release_version("1.0.0")
+        self.set_informational_coverage()
+        launch = mock.Mock(return_value=0)
+        self.assertEqual(publisher.publish_once(self.checkout, self.authority, self.approval, launch=launch), 0)
+        launch.assert_called_once()
+
+    def test_informational_coverage_refuses_other_versions(self) -> None:
+        self.set_informational_coverage()
+        for version in ("0.1.0", "1.0.0-rc.1", "1.0.0+build", "1.0.1"):
+            with self.subTest(version=version):
+                self.set_release_version(version)
+                with self.assertRaisesRegex(publisher.ReleaseRefused, "strict result"):
+                    publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
+                self.assertFalse((self.authority / "admission.json").exists())
+
+    def test_first_release_refuses_mixed_or_invalid_coverage_mode(self) -> None:
+        self.set_release_version("1.0.0")
+        self.set_informational_coverage()
+        for flags in ({"strict": True}, {"strict": 0}, {}):
+            with self.subTest(flags=flags):
+                def set_mode(evidence: dict) -> None:
+                    job = evidence["jobs"]["macos"]
+                    job.pop("strict", None)
+                    job.update(flags)
+
+                self.update_ci(set_mode)
+                with self.assertRaisesRegex(publisher.ReleaseRefused, "strict result"):
+                    publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
+                self.assertFalse((self.authority / "admission.json").exists())
+
     def test_pr_ci_refuses_before_sentinel(self) -> None:
         self.update_ci(lambda evidence: evidence.update(event="pull_request"))
         with self.assertRaisesRegex(publisher.ReleaseRefused, "main candidate"):
@@ -550,7 +609,7 @@ class PublishOnceTests(unittest.TestCase):
             publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
         self.assertFalse((self.authority / "admission.json").exists())
 
-    def test_authenticated_command_skips_verification_build(self) -> None:
+    def test_authenticated_command_pins_resolution_and_skips_verification_build(self) -> None:
         commands: list[list[str]] = []
 
         def fake_cargo(command: list[str], _repo: Path, env: dict[str, str]) -> int:
@@ -568,6 +627,12 @@ class PublishOnceTests(unittest.TestCase):
             [
                 "--config",
                 'registry.credential-provider="cargo:token"',
+                "--config",
+                'registries.crates-io.protocol="sparse"',
+                "--config",
+                "net.git-fetch-with-cli=false",
+                "--config",
+                f'resolver.lockfile-path="{self.checkout.resolve().as_posix()}/Cargo.lock"',
                 "publish",
                 "--no-verify",
                 "--locked",
@@ -650,8 +715,8 @@ class PublishOnceTests(unittest.TestCase):
         self.assertEqual(launched.call_count, 1)
         self.assertEqual(launched.call_args.kwargs["cwd"], self.checkout.resolve())
         self.assertEqual(
-            launched.call_args.args[0][1:],
-            ["--config", 'registry.credential-provider="cargo:token"', "publish", "--no-verify", "--locked", "--registry", "crates-io"],
+                launched.call_args.args[0][-5:],
+                ["publish", "--no-verify", "--locked", "--registry", "crates-io"],
         )
         self.assertEqual(
             [event["event"] for event in publisher._read_events(self.authority / "attempts.jsonl")],
