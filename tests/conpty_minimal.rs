@@ -117,10 +117,10 @@ async fn exit_before_first_wait(cancel_first: bool) {
         );
     }
 
-    process
-        .writer()
-        .write_all(b"exit 23\r\n")
+    let mut writer = process.writer();
+    timeout(Duration::from_secs(2), writer.write_all(b"exit 23\r\n"))
         .await
+        .expect("sending exit command timed out")
         .expect("send exit command");
     let mut reader = process.reader();
     timeout(Duration::from_secs(5), async {
