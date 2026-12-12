@@ -13,7 +13,9 @@ arguments, files, shell history, and logs.
 
 1. Fetch `khiops/async-xpty` and use a clean checkout of a commit reachable
    from its fetched `origin/main`. Record its full SHA and target version.
-   Verify that the tag `v<version>` and the crates.io target version are absent.
+   Verify that the crates.io target version is absent. The tag `v<version>`
+   must be absent for a new attempt or match the previously recorded signed
+   object and peeled commit when resuming an interrupted release.
    For the first release, the crate name itself must be absent; an existing or
    indeterminate name is a stop, not an invitation to publish into it.
 2. Obtain one successful `main` or manual CI run/attempt that **checked out
@@ -24,13 +26,16 @@ arguments, files, shell history, and logs.
    available; otherwise select and validate a new candidate. A later advance
    of `main` does not invalidate an already qualified run on this SHA.
    Save the verified result as `ci-evidence.json` in the private directory:
-   `repository: "khiops/async-xpty"`, `ref: "refs/heads/main"`, `event:
-   "push"` or `"workflow_dispatch"`, `candidate_sha`, numeric `run_id` and
+   `repository: "khiops/async-xpty"`, the actual `ref: "refs/heads/<branch>"`,
+   `event: "push"` or `"workflow_dispatch"`, `candidate_sha`, numeric `run_id` and
    `attempt`, and `jobs` keyed by `linux`, `macos`, and `windows`. Each job has
    the same `run_id`, `attempt`, and `checkout_sha`, plus numeric `job_id`,
    `strict: true`, `conclusion: "success"`, and integer source-line `covered`
    and `total`. Compare this record with the retained complete job logs and
-   GitHub run metadata before approving its SHA-256. The runner rejects
+   GitHub run metadata before approving its SHA-256. A push run must have
+   `ref: "refs/heads/main"`; a manual run may use another branch if its
+   checked-out candidate SHA is already an ancestor of fetched `origin/main`.
+   The runner rejects
    inconsistent records; the operator establishes that their contents are real.
 3. Keep an authoritative private directory outside the checkout for this
    `(registry, crate, version)`. Use one such directory and one active
@@ -62,6 +67,8 @@ arguments, files, shell history, and logs.
    async-xpty --version <version> --manifest <private>/package-files.json
    --checksum <second archive SHA-256>`. The helper reads without extracting
    paths and rejects duplicates, links, unsafe paths and incomplete content.
+   It refuses archives over 50 MiB compressed or 100 MiB uncompressed; review
+   that bound if a later release genuinely needs a larger package.
    The file sets and hashes must agree. Check `.cargo_vcs_info.json` against
    the candidate SHA and packaged `Cargo.lock` against the checkout lock.
    Inspect the packaged README's conditional registry and pinned-Git
@@ -85,19 +92,19 @@ arguments, files, shell history, and logs.
 
 The maintainer must approve the exact candidate SHA, tag, crate, version,
 registry, crates.io account, `Cargo.lock` hash, `package-files.json` hash,
-`ci-evidence.json` hash, `dry-runs.json` hash and release-notes hash. Store
-those values in `approval.json` in the same
+`ci-evidence.json` hash, `dry-runs.json` hash and release-notes hash
+(`notes_sha256`). Store those values in `approval.json` in the same
 private directory, along with `preflight_sha256`, its canonical
 `authority_dir`, `attempt: 1`, and a never-reused `approval_id`. Any changed value
 requires a new approval. The approval file contains no token.
 
 Before pushing the tag, recheck the complete approved preflight, registry
 name/version state, GitHub destination `khiops/async-xpty`, and clean checkout.
-Create an annotated signed `v<version>` tag, record its tag-object ID and
-peeled commit in the private record **before** pushing it, then push only that
-tag to the verified repository. Verify the signature with `git tag -v
-v<version>` and compare its signer fingerprint with the approved maintainer
-key. Read the remote tag object and peeled commit back after the push, even
+Create an annotated signed `v<version>` tag and verify its signature with
+`git tag -v v<version>` against the approved maintainer key. Record its
+tag-object ID, signer fingerprint and peeled commit in the private record
+**before** pushing it. Then push only that tag to the verified repository.
+Read the remote tag object and peeled commit back after the push, even
 when the push reported success. If the remote tag already exists, continue
 only if its signed object and peeled commit match the record. An unavailable
 or divergent read stops the upload; never replace a divergent tag. A later
@@ -154,8 +161,9 @@ only on confirmed absence, with the approved `release-notes.md`, explicit
 `--repo khiops/async-xpty`, and `--verify-tag`. An existing matching
 published release can be accepted; a draft, divergence, or unknown state
 stops for review. Read back the release body as a Unicode string through
-`gh release view v<version> --repo khiops/async-xpty --json body,tagName,isDraft,url`
-and compare it exactly with the approved UTF-8 notes file; a difference stops
+`gh release view v<version> --repo khiops/async-xpty --json body,tagName,isDraft,url`.
+First rehash the local UTF-8 notes file and compare it with the approved
+`notes_sha256`, then compare its Unicode text exactly with the remote body; a difference stops
 for review. Read back the tag and URL too. Only then close
 issue #25 and read back its closed state.
 

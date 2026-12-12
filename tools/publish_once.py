@@ -85,7 +85,12 @@ def _read_events(path: Path) -> list[dict[str, object]]:
     if not path.exists():
         return []
     try:
-        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        raw = path.read_bytes()
+        if raw and not raw.endswith(b"\n"):
+            raise ReleaseRefused("attempt ledger ends with an incomplete line")
+        events = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+    except ReleaseRefused:
+        raise
     except (ValueError, UnicodeError) as error:
         raise ReleaseRefused("attempt ledger is incomplete or invalid") from error
     if not all(isinstance(event, dict) for event in events):
@@ -111,9 +116,11 @@ def _git(repo: Path, *args: str) -> str:
 def _check_ci_evidence(evidence: dict[str, object], candidate: str) -> None:
     if (
         evidence.get("repository") != "khiops/async-xpty"
-        or evidence.get("ref") != "refs/heads/main"
         or evidence.get("event") not in ("push", "workflow_dispatch")
         or evidence.get("candidate_sha") != candidate
+        or not isinstance(evidence.get("ref"), str)
+        or not evidence["ref"].startswith("refs/heads/")
+        or (evidence["event"] == "push" and evidence["ref"] != "refs/heads/main")
     ):
         raise ReleaseRefused("CI run does not identify this main candidate")
     run_id = evidence.get("run_id")
@@ -123,6 +130,7 @@ def _check_ci_evidence(evidence: dict[str, object], candidate: str) -> None:
     jobs = evidence.get("jobs")
     if not isinstance(jobs, dict) or set(jobs) != {"linux", "macos", "windows"}:
         raise ReleaseRefused("CI evidence needs all three platforms")
+    job_ids: set[int] = set()
     for platform, job in jobs.items():
         if not isinstance(job, dict) or any(
             job.get(key) != value
@@ -132,6 +140,9 @@ def _check_ci_evidence(evidence: dict[str, object], candidate: str) -> None:
             )
         ) or job.get("strict") is not True or type(job.get("job_id")) is not int or job["job_id"] < 1:
             raise ReleaseRefused(f"{platform} CI identity or strict result is invalid")
+        if job["job_id"] in job_ids:
+            raise ReleaseRefused("CI job identifiers must be distinct")
+        job_ids.add(job["job_id"])
         covered, total = job.get("covered"), job.get("total")
         if any(type(value) is not int for value in (covered, total)) or total < 1 or covered < 0 or covered > total or covered * 10 < total * 9:
             raise ReleaseRefused(f"{platform} source coverage is below 90% or invalid")
@@ -153,6 +164,10 @@ def _check_inputs(repo: Path, authority: Path, approval: dict[str, object]) -> N
         raise ReleaseRefused("Cargo.toml does not match the approval")
     if _git(repo, "rev-parse", "HEAD") != approval.get("candidate_sha"):
         raise ReleaseRefused("checkout SHA differs from the approval")
+    try:
+        _git(repo, "merge-base", "--is-ancestor", approval["candidate_sha"], "origin/main")
+    except subprocess.CalledProcessError as error:
+        raise ReleaseRefused("candidate is not an ancestor of fetched origin/main") from error
     if _git(repo, "status", "--porcelain", "--untracked-files=normal"):
         raise ReleaseRefused("checkout is dirty")
     if sha256(repo / "Cargo.lock") != approval.get("lock_sha256"):
@@ -203,7 +218,7 @@ def publish_once(
         raise ReleaseRefused("CARGO_REGISTRY_TOKEN is required for the upload")
     _check_inputs(repo, authority, approval)
     attempt = approval.get("attempt")
-    if not isinstance(attempt, int) or attempt < 1:
+    if type(attempt) is not int or attempt < 1:
         raise ReleaseRefused("approval needs a positive attempt number")
     if not isinstance(approval.get("approval_id"), str) or not approval["approval_id"]:
         raise ReleaseRefused("approval needs an identifier")

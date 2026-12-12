@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import multiprocessing
@@ -160,9 +161,11 @@ class PublishOnceTests(unittest.TestCase):
             )
             for index in range(2)
         ]
-        for worker in workers:
-            worker.start()
+        started = []
         try:
+            for worker in workers:
+                worker.start()
+                started.append(worker)
             start.set()
             deadline = time.monotonic() + 10
             while not list(self.authority.glob("launched-*")) and time.monotonic() < deadline:
@@ -171,9 +174,13 @@ class PublishOnceTests(unittest.TestCase):
             loser = results.get(timeout=10)
             self.assertEqual(loser[0], "refused")
         finally:
+            start.set()
             release.set()
-            for worker in workers:
+            for worker in started:
                 worker.join(timeout=10)
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(timeout=10)
         self.assertTrue(all(worker.exitcode == 0 for worker in workers))
         winner = results.get(timeout=10)
         self.assertEqual(winner, ("completed", 0))
@@ -250,6 +257,42 @@ class PublishOnceTests(unittest.TestCase):
         with self.assertRaisesRegex(publisher.ReleaseRefused, "strict result"):
             publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
         self.assertFalse((self.authority / "admission.json").exists())
+
+    def test_duplicate_ci_job_id_refuses_before_sentinel(self) -> None:
+        self.update_ci(lambda evidence: evidence["jobs"]["windows"].update(job_id=1))
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "must be distinct"):
+            publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
+        self.assertFalse((self.authority / "admission.json").exists())
+
+    def test_candidate_outside_fetched_main_refuses_before_sentinel(self) -> None:
+        def fake_git(_repo: Path, *args: str) -> str:
+            if args[0] == "merge-base":
+                raise subprocess.CalledProcessError(1, args)
+            return SHA if args[0] == "rev-parse" else ""
+
+        with mock.patch.object(publisher, "_git", side_effect=fake_git):
+            with self.assertRaisesRegex(publisher.ReleaseRefused, "not an ancestor"):
+                publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
+        self.assertFalse((self.authority / "admission.json").exists())
+
+    def test_manual_ci_run_on_candidate_branch_is_accepted(self) -> None:
+        self.update_ci(lambda evidence: evidence.update(event="workflow_dispatch", ref="refs/heads/release-candidate"))
+        self.assertEqual(
+            publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0), 0
+        )
+
+    def test_incomplete_event_line_blocks_retry(self) -> None:
+        (self.authority / "admission.json").write_text(
+            json.dumps({"registry": "crates-io", "crate": "async-xpty", "version": "0.1.0"}),
+            encoding="utf-8",
+        )
+        (self.authority / "attempts.jsonl").write_text(
+            json.dumps({"event": "pre_child_rejected", "attempt": 1, "approval_id": "approved-attempt-1"}),
+            encoding="utf-8",
+        )
+        newer = {**self.approval, "attempt": 2, "approval_id": "approved-attempt-2"}
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "incomplete line"):
+            publisher.publish_once(self.checkout, self.authority, newer, launch=lambda *_: 0)
 
     def test_reused_approval_identifier_refuses_retry(self) -> None:
         with mock.patch.object(
@@ -349,7 +392,7 @@ class VerifyCrateTests(unittest.TestCase):
 
     def test_inventory_and_cli_verification(self) -> None:
         self.make_archive(["async-xpty-0.1.0/README.md"])
-        files = verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
+        files, _checksum = verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
         self.assertEqual(
             files,
             {"README.md": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"},
@@ -381,6 +424,29 @@ class VerifyCrateTests(unittest.TestCase):
         self.make_archive(["async-xpty-0.1.0/README.md"], link=True)
         with self.assertRaisesRegex(verify_crate.InvalidCrate, "unsupported"):
             verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
+
+    def test_missing_gzip_footer_is_rejected(self) -> None:
+        self.make_archive(["async-xpty-0.1.0/README.md"])
+        self.archive.write_bytes(self.archive.read_bytes()[:-8])
+        with self.assertRaisesRegex(verify_crate.InvalidCrate, "gzip stream"):
+            verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
+
+    def test_missing_tar_terminator_is_rejected(self) -> None:
+        self.make_archive(["async-xpty-0.1.0/README.md"])
+        content = gzip.decompress(self.archive.read_bytes())
+        with tarfile.open(fileobj=io.BytesIO(content), mode="r:") as package:
+            list(package)
+            end_of_entries = package.offset
+        self.archive.write_bytes(gzip.compress(content[:end_of_entries], mtime=0))
+        with self.assertRaisesRegex(verify_crate.InvalidCrate, "TAR trailer"):
+            verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
+
+    def test_windows_reserved_archive_names_are_rejected(self) -> None:
+        for name in ("CON.txt", "folder/name.", "folder/C:outside"):
+            with self.subTest(name=name):
+                self.make_archive([f"async-xpty-0.1.0/{name}"])
+                with self.assertRaisesRegex(verify_crate.InvalidCrate, "unsafe"):
+                    verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
 
 
 if __name__ == "__main__":

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import tarfile
+import zlib
 from pathlib import Path
 
 
@@ -14,20 +16,50 @@ class InvalidCrate(Exception):
     """The archive cannot be used as release evidence."""
 
 
-def archive_files(archive: Path, crate: str, version: str) -> dict[str, str]:
+def archive_files(archive: Path, crate: str, version: str) -> tuple[dict[str, str], str]:
+    if archive.stat().st_size > 50 * 1024 * 1024:
+        raise InvalidCrate("compressed archive exceeds 50 MiB")
+    compressed = archive.read_bytes()
+    if len(compressed) > 50 * 1024 * 1024:
+        raise InvalidCrate("compressed archive exceeds 50 MiB")
+    checksum = hashlib.sha256(compressed).hexdigest()
+    try:
+        decoder = zlib.decompressobj(31)
+        content = decoder.decompress(compressed, 100 * 1024 * 1024 + 1)
+        if len(content) > 100 * 1024 * 1024 or decoder.unconsumed_tail:
+            raise InvalidCrate("uncompressed archive exceeds 100 MiB")
+        content += decoder.flush(100 * 1024 * 1024 + 1 - len(content))
+    except zlib.error as error:
+        raise InvalidCrate(f"incomplete gzip stream: {error}") from error
+    if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise InvalidCrate("incomplete or trailing gzip stream")
+    if len(content) > 100 * 1024 * 1024:
+        raise InvalidCrate("uncompressed archive exceeds 100 MiB")
     prefix = f"{crate}-{version}/"
     files: dict[str, str] = {}
     seen: set[str] = set()
-    total = 0
     try:
-        with tarfile.open(archive, "r:gz") as package:
+        with tarfile.open(fileobj=io.BytesIO(content), mode="r:") as package:
             for entry in package:
                 name = entry.name
+                if entry.isdir() and name.rstrip("/") == prefix.rstrip("/"):
+                    continue
                 if not name.startswith(prefix):
                     raise InvalidCrate(f"unexpected archive path: {name}")
                 relative = name[len(prefix) :].rstrip("/")
                 parts = relative.split("/")
-                if not relative or any(part in ("", ".", "..") for part in parts) or "\\" in relative:
+                if not relative or "\\" in relative or any(
+                    part in ("", ".", "..")
+                    or part[-1] in (" ", ".")
+                    or ":" in part
+                    or any(ord(char) < 32 for char in part)
+                    or part.split(".", 1)[0].upper() in {
+                        "CON", "PRN", "AUX", "NUL",
+                        *(f"COM{number}" for number in range(1, 10)),
+                        *(f"LPT{number}" for number in range(1, 10)),
+                    }
+                    for part in parts
+                ):
                     raise InvalidCrate(f"unsafe archive path: {name}")
                 key = relative.casefold()
                 if key in seen:
@@ -37,9 +69,6 @@ def archive_files(archive: Path, crate: str, version: str) -> dict[str, str]:
                     continue
                 if not entry.isfile():
                     raise InvalidCrate(f"unsupported archive entry: {name}")
-                total += entry.size
-                if total > 100 * 1024 * 1024:
-                    raise InvalidCrate("uncompressed archive exceeds 100 MiB")
                 source = package.extractfile(entry)
                 if source is None:
                     raise InvalidCrate(f"missing archive content: {name}")
@@ -52,11 +81,14 @@ def archive_files(archive: Path, crate: str, version: str) -> dict[str, str]:
                 if count != entry.size:
                     raise InvalidCrate(f"incomplete archive content: {name}")
                 files[relative] = digest.hexdigest()
+            trailer = content[package.offset :]
+            if len(trailer) < 1024 or len(trailer) % 512 or any(trailer):
+                raise InvalidCrate("incomplete or nonzero TAR trailer")
     except (OSError, EOFError, tarfile.TarError) as error:
         raise InvalidCrate(f"cannot read complete archive: {error}") from error
     if not files:
         raise InvalidCrate("archive has no files")
-    return dict(sorted(files.items()))
+    return dict(sorted(files.items())), checksum
 
 
 def main() -> int:
@@ -69,7 +101,7 @@ def main() -> int:
     parser.add_argument("--checksum")
     args = parser.parse_args()
     try:
-        files = archive_files(args.archive, args.crate, args.version)
+        files, checksum = archive_files(args.archive, args.crate, args.version)
         record = {"crate": args.crate, "version": args.version, "files": files}
         if args.mode == "manifest":
             if args.manifest.exists():
@@ -78,9 +110,7 @@ def main() -> int:
         else:
             if args.checksum is None or re.fullmatch(r"[0-9a-fA-F]{64}", args.checksum) is None:
                 raise InvalidCrate("registry checksum is required")
-            with args.archive.open("rb") as source:
-                digest = hashlib.file_digest(source, "sha256").hexdigest()
-            if digest != args.checksum.lower():
+            if checksum != args.checksum.lower():
                 raise InvalidCrate("registry checksum differs from downloaded archive")
             expected = json.loads(args.manifest.read_text(encoding="utf-8"))
             if record != expected:
