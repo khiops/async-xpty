@@ -558,11 +558,16 @@ fn create_process_with_attributes(
             &mut attr_list_size,
         )
     };
-    let mut attr_list_buf: Vec<u8> = vec![0; attr_list_size];
+    // Match the alignment guaranteed by HeapAlloc on 64-bit Windows.
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct AttributeStorage([u8; 16]);
+    let storage_len = attr_list_size.div_ceil(std::mem::size_of::<AttributeStorage>());
+    let mut attr_list_buf = vec![AttributeStorage([0; 16]); storage_len];
     let attr_list = attr_list_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
     // SAFETY: the buffer size comes from the documented sizing call. Its
-    // alignment relies on the global allocator despite Vec<u8>'s alignment-1
-    // request; that assumption is tracked in issue #2.
+    // backing allocation is 16-byte aligned, large enough for that size,
+    // and remains live through deletion of the attribute list.
     let ok = unsafe {
         InitializeProcThreadAttributeList(attr_list, attribute_count, 0, &mut attr_list_size)
     };
