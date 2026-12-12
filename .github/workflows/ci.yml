@@ -60,9 +60,9 @@ jobs:
       - run: cargo install cargo-llvm-cov --version 0.9.2 --locked
         env:
           RUSTFLAGS: ""
-      # Report compiled source coverage for each OS. Keep this informational
-      # until the existing platform bugs are fixed and the 90% gate is enabled.
-      - run: cargo llvm-cov --all-targets --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
+      # Temporary inventory of executable source lines by platform.
+      - run: cargo llvm-cov --all-targets --json --output-path coverage.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
+      - run: cat coverage.json
 
   windows-cross-lint:
     name: clippy (windows target, from linux)
