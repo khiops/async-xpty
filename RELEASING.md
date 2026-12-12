@@ -164,7 +164,9 @@ upload. A crash or uncertain result keeps the sentinel; it is never deleted
 to retry. The runner permits a
 new numbered attempt only after its **own** pre-child refusal is recorded,
 the former runner is inert, the full preflight is repeated, and the maintainer
-has approved a new `approval_id` and attempt number. Once Cargo launch has
+ has approved a new `approval_id` and attempt number. The new dry-run and
+ preflight hashes must differ from the prior attempt; changing only the
+ approval ID is insufficient. Once Cargo launch has
 been attempted, even an exception or a timeout is ambiguous. A registry 404
 after that point does not authorize another upload.
 
@@ -202,9 +204,11 @@ the remote body; a difference stops
 for review. Read back the tag and URL too. Only then close
 issue #25 and read back its closed state.
 
-For a later version, verify that the approved crates.io account can publish
-to the existing crate and that the **target version** is absent, including
-from yanked versions. Update the README's exact registry version and verify
+For a later version, confirm immediately before upload that the approved
+crates.io account remains an owner of the existing crate and that the
+**target version** is absent, including from yanked versions. A missing or
+uncertain ownership or version response stops the upload. Update the README's
+exact registry version and verify
 the consumer copies that version from the packaged README. Keep the exact-SHA CI, package, approval, and registry
 checks. A trusted-publishing workflow is a separate change after its
 identity and permissions are configured.

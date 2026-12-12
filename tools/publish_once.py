@@ -387,7 +387,12 @@ def publish_once(
         )
         if launch is None:
             child = subprocess.Popen(command, cwd=repo, env=env)
-            exit_code = child.wait()
+            while True:
+                try:
+                    exit_code = child.wait()
+                    break
+                except KeyboardInterrupt:
+                    print("Cargo may still be publishing; waiting under the release lock", file=sys.stderr)
         else:
             exit_code = launch(command, repo, env)
         _append_event(

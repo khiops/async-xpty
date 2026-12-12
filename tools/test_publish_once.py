@@ -513,6 +513,17 @@ class PublishOnceTests(unittest.TestCase):
         )
         self.assertTrue((self.authority / "admission.json").exists())
 
+    def test_interrupted_wait_keeps_cargo_under_the_lock(self) -> None:
+        child = mock.Mock()
+        child.wait.side_effect = [KeyboardInterrupt(), 0]
+        with mock.patch.object(publisher.subprocess, "Popen", return_value=child):
+            self.assertEqual(publisher.publish_once(self.checkout, self.authority, self.approval), 0)
+        self.assertEqual(child.wait.call_count, 2)
+        self.assertEqual(
+            [event["event"] for event in publisher._read_events(self.authority / "attempts.jsonl")],
+            ["reserved", "launching", "finished"],
+        )
+
 
 class VerifyCrateTests(unittest.TestCase):
     def setUp(self) -> None:
