@@ -188,7 +188,8 @@ impl PtyProcess {
 
     /// Wait for the child process to exit and return its [`ExitStatus`].
     ///
-    /// This consumes the mutable reference and should be called at most once.
+    /// Dropping a pending wait leaves the process available for a later wait.
+    /// On Unix, a completed wait reaps the child and should not be repeated.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         self.inner.wait().await
     }

@@ -24,6 +24,7 @@
 use std::io;
 use std::sync::Arc;
 
+use tokio::sync::watch;
 use tokio::task;
 
 use windows_sys::Win32::Foundation::SetHandleInformation;
@@ -145,6 +146,33 @@ fn wait_for_exit(wait_handle: SendHandle) -> io::Result<ExitStatus> {
     }
 }
 
+type SharedExit = Arc<io::Result<ExitStatus>>;
+
+async fn wait_for_published_exit(
+    receiver: &mut watch::Receiver<Option<SharedExit>>,
+) -> io::Result<ExitStatus> {
+    loop {
+        // Read the current value first: the child may have exited before the
+        // first public wait, or while an earlier wait future was cancelled.
+        let current = receiver.borrow_and_update().clone();
+        if let Some(result) = current {
+            return match result.as_ref() {
+                Ok(status) => Ok(status.clone()),
+                Err(error) => Err(match error.raw_os_error() {
+                    Some(code) => io::Error::from_raw_os_error(code),
+                    None => io::Error::new(error.kind(), error.to_string()),
+                }),
+            };
+        }
+        receiver.changed().await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "process exit watcher stopped without a result",
+            )
+        })?;
+    }
+}
+
 /// A `HPCON` wrapper that is safe to send across threads.
 ///
 /// Supports idempotent `close()` — the watcher thread calls it when the child
@@ -206,6 +234,9 @@ pub struct WinPtyProcess {
     hpc: Arc<SendHpcon>,
     /// The child process handle.
     process_handle: SendHandle,
+    /// Exit result published by the existing ConPTY watcher. This receiver
+    /// does not keep the sender alive if that watcher stops unexpectedly.
+    exit_rx: watch::Receiver<Option<SharedExit>>,
     /// The job that contains the child and all of its descendants when
     /// containment was available at spawn time.
     job_handle: Option<SendHandle>,
@@ -263,11 +294,10 @@ impl WinPtyProcess {
     }
 
     /// Wait for the child process to exit and return its [`ExitStatus`].
+    /// Dropping this future leaves no additional native waiter or process
+    /// handle behind; a later call can still observe the same exit result.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        let wait_handle = duplicate_handle(self.process_handle.0)?;
-        task::spawn_blocking(move || wait_for_exit(wait_handle))
-            .await
-            .map_err(io::Error::other)?
+        wait_for_published_exit(&mut self.exit_rx).await
     }
 
     /// Returns the OS process ID of the child.
@@ -850,11 +880,13 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
 
     // Watcher: close pseudoconsole when child exits
     let process_handle = SendHandle(pi.hProcess);
+    let (exit_tx, exit_rx) = watch::channel(None);
     {
         let hpc_watcher = Arc::clone(&hpc);
         let watcher_handle = duplicate_handle(process_handle.0)?;
         task::spawn_blocking(move || {
-            let _ = wait_for_exit(watcher_handle);
+            let result = wait_for_exit(watcher_handle);
+            let _ = exit_tx.send(Some(Arc::new(result)));
             hpc_watcher.close();
         });
     }
@@ -864,6 +896,7 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
     Ok(WinPtyProcess {
         hpc,
         process_handle,
+        exit_rx,
         job_handle,
         kill_tree_scope,
         process_id: pi.dwProcessId,

@@ -96,3 +96,66 @@ async fn conpty_writer_reaches_shell() {
         String::from_utf8_lossy(&output)
     );
 }
+
+#[cfg(windows)]
+async fn exit_before_first_wait(cancel_first: bool) {
+    use async_xpty::CommandBuilder;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{timeout, Duration};
+
+    let mut process = CommandBuilder::new("cmd.exe")
+        .arg("/k")
+        .spawn()
+        .await
+        .expect("spawn test shell");
+    if cancel_first {
+        assert!(
+            timeout(Duration::from_millis(40), process.wait())
+                .await
+                .is_err(),
+            "test shell exited before wait cancellation"
+        );
+    }
+
+    process
+        .writer()
+        .write_all(b"exit 23\r\n")
+        .await
+        .expect("send exit command");
+    let mut reader = process.reader();
+    timeout(Duration::from_secs(5), async {
+        let mut chunk = [0; 1024];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => return Ok::<(), std::io::Error>(()),
+                Err(error) if error.raw_os_error() == Some(109) => {
+                    // Closing ConPTY can end the output pipe with ERROR_BROKEN_PIPE.
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+    .expect("ConPTY did not close after shell exit")
+    .expect("read ConPTY output");
+
+    let status = timeout(Duration::from_secs(1), process.wait())
+        .await
+        .expect("wait did not observe the already-exited child")
+        .expect("wait failed");
+    assert_eq!(status.code(), Some(23));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn first_wait_after_exit_observes_status() {
+    exit_before_first_wait(false).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn first_wait_after_cancel_and_exit_observes_status() {
+    exit_before_first_wait(true).await;
+}

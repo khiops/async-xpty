@@ -8,9 +8,35 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use tokio::io::AsyncWrite;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-use super::{start_io_pumps, CreatePipe, SendHandle, WinPtyWriter};
+use super::{
+    start_io_pumps, wait_for_published_exit, CreatePipe, SendHandle, SharedExit, WinPtyWriter,
+};
+
+#[tokio::test]
+async fn closed_exit_channel_returns_error() {
+    let (sender, mut receiver) = watch::channel(None::<SharedExit>);
+    drop(sender);
+
+    let error = wait_for_published_exit(&mut receiver)
+        .await
+        .expect_err("closed watcher channel must fail");
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn published_native_wait_error_keeps_raw_code() {
+    let (sender, mut receiver) = watch::channel(None::<SharedExit>);
+    sender
+        .send(Some(Arc::new(Err(std::io::Error::from_raw_os_error(5)))))
+        .expect("receiver must remain open");
+
+    let error = wait_for_published_exit(&mut receiver)
+        .await
+        .expect_err("published native error must fail");
+    assert_eq!(error.raw_os_error(), Some(5));
+}
 
 fn anonymous_pipe() -> (File, File) {
     let mut reader = std::ptr::null_mut();
