@@ -49,6 +49,7 @@ async fn test_write_input() {
     let pty = CommandBuilder::new("/bin/sh").spawn().await.unwrap();
 
     let mut writer = pty.writer();
+    writer.shutdown().await.unwrap();
     writer.write_all(b"echo test123\n").await.unwrap();
 
     // Give the shell time to execute and echo
@@ -71,17 +72,55 @@ async fn test_write_input() {
     pty.kill().ok();
 }
 
-/// SC-04: Resize the PTY without error.
+/// SC-04: The child observes both requested dimensions after a resize.
 #[tokio::test]
 async fn test_resize() {
-    let pty = CommandBuilder::new("/bin/sh").spawn().await.unwrap();
+    let mut pty = CommandBuilder::new("/bin/sh")
+        .arg("-c")
+        .arg("stty size; read line; stty size")
+        .size(80, 24)
+        .spawn()
+        .await
+        .unwrap();
+    let mut reader = pty.reader();
+    let mut output = Vec::new();
+    let mut buf = [0_u8; 128];
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !output
+            .windows(b"24 80\r\n".len())
+            .any(|part| part == b"24 80\r\n")
+        {
+            let read = reader.read(&mut buf).await?;
+            if read == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            output.extend_from_slice(&buf[..read]);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .expect("initial PTY size timed out")
+    .expect("initial PTY size failed");
     pty.resize(PtySize {
-        cols: 120,
-        rows: 40,
+        cols: 101,
+        rows: 39,
     })
     .await
     .unwrap();
-    pty.kill().ok();
+    pty.writer().write_all(b"\n").await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        reader.read_to_end(&mut output),
+    )
+    .await
+    .expect("resized PTY output timed out")
+    .expect("resized PTY output failed");
+    assert!(
+        output.ends_with(b"39 101\r\n"),
+        "child did not observe both resized dimensions: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(pty.wait().await.unwrap().code(), Some(0));
 }
 
 /// SC-05: Exit code is propagated correctly.
@@ -132,6 +171,47 @@ async fn test_env_and_cwd() {
 
     assert!(output.contains("bar"), "expected 'bar' in {:?}", output);
     assert!(output.contains("/tmp"), "expected '/tmp' in {:?}", output);
+}
+
+#[tokio::test]
+async fn test_builder_argument_environment_and_initial_size() {
+    let command = "printf 'A=%s|%s|%s;E=%s|%s|%s;S=' \"$1\" \"$2\" \"$3\" \"$XPTY_BUILDER_ONE\" \"$XPTY_BUILDER_TWO\" \"$XPTY_BUILDER_THREE\"; stty size";
+    let mut pty = CommandBuilder::new("/bin/sh")
+        .arg("-c")
+        .args([command, "_", "first", "second", "third"])
+        .env("XPTY_BUILDER_ONE", "one")
+        .envs([("XPTY_BUILDER_TWO", "two"), ("XPTY_BUILDER_THREE", "three")])
+        .size(103, 37)
+        .spawn()
+        .await
+        .expect("spawn builder fixture");
+    let mut output = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        pty.reader().read_to_end(&mut output),
+    )
+    .await
+    .expect("builder fixture output timed out")
+    .expect("builder fixture output failed");
+    let status = pty.wait().await.expect("builder fixture wait failed");
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(output, b"A=first|second|third;E=one|two|three;S=37 103\r\n");
+}
+
+#[tokio::test]
+async fn test_missing_working_directory_returns_enoent() {
+    let missing = std::env::temp_dir().join(format!(
+        "async-xpty-missing-directory-{}",
+        std::process::id()
+    ));
+    assert!(!missing.exists(), "fixture directory unexpectedly exists");
+    let error = CommandBuilder::new("/bin/sh")
+        .current_dir(missing)
+        .spawn()
+        .await
+        .err()
+        .expect("spawn should refuse a missing working directory");
+    assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
 }
 
 /// SC-08: Spawning a non-existent program returns an error.
@@ -376,6 +456,7 @@ fn test_exit_status_api() {
     assert!(s.success());
     assert_eq!(s.code(), Some(0));
     assert_eq!(s.signal(), None);
+    assert_eq!(s.to_string(), "exit code 0");
 
     let s = crate::ExitStatus::from_code(1);
     assert!(!s.success());
@@ -384,6 +465,7 @@ fn test_exit_status_api() {
     assert_eq!(s.code(), None);
     assert_eq!(s.signal(), Some(9));
     assert!(!s.success());
+    assert_eq!(s.to_string(), "signal 9");
 }
 
 /// Verify `PtySize` default.

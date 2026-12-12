@@ -263,6 +263,9 @@ impl tokio::io::AsyncRead for PtyReader {
 /// Async writer for the PTY input stream (child stdin).
 ///
 /// Implements [`tokio::io::AsyncWrite`].
+/// A PTY has no separate write half to close. `shutdown()` therefore leaves
+/// the stream open; send the terminal's EOF character or an exit command when
+/// the child should stop reading input.
 pub struct PtyWriter {
     #[cfg(unix)]
     inner: unix::UnixPtyWriter,
