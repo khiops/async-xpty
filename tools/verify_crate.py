@@ -37,21 +37,28 @@ def archive_files(archive: Path, crate: str, version: str) -> tuple[dict[str, st
         raise InvalidCrate("uncompressed archive exceeds 100 MiB")
     prefix = f"{crate}-{version}/"
     files: dict[str, str] = {}
-    seen: set[str] = set()
+    kinds: dict[str, str] = {}
+    explicit_directories: set[str] = set()
+    root_seen = False
     try:
         with tarfile.open(fileobj=io.BytesIO(content), mode="r:") as package:
             for entry in package:
                 name = entry.name
                 if entry.isdir() and name.rstrip("/") == prefix.rstrip("/"):
+                    if root_seen:
+                        raise InvalidCrate("duplicate archive root directory")
+                    root_seen = True
                     continue
                 if not name.startswith(prefix):
                     raise InvalidCrate(f"unexpected archive path: {name}")
+                if entry.isfile() and name.endswith("/"):
+                    raise InvalidCrate(f"unsafe archive path: {name}")
                 relative = name[len(prefix) :].rstrip("/")
                 parts = relative.split("/")
                 if not relative or "\\" in relative or any(
                     part in ("", ".", "..")
                     or part[-1] in (" ", ".")
-                    or ":" in part
+                    or any(char in part for char in '<>:"|?*')
                     or any(ord(char) < 32 for char in part)
                     or part.split(".", 1)[0].upper() in {
                         "CON", "PRN", "AUX", "NUL",
@@ -61,14 +68,27 @@ def archive_files(archive: Path, crate: str, version: str) -> tuple[dict[str, st
                     for part in parts
                 ):
                     raise InvalidCrate(f"unsafe archive path: {name}")
+                for depth in range(1, len(parts)):
+                    parent = "/".join(parts[:depth]).casefold()
+                    if kinds.get(parent) == "file":
+                        raise InvalidCrate(f"file is also a directory: {name}")
+                    kinds[parent] = "directory"
                 key = relative.casefold()
-                if key in seen:
-                    raise InvalidCrate(f"duplicate archive path: {name}")
-                seen.add(key)
                 if entry.isdir():
+                    if kinds.get(key) == "file":
+                        raise InvalidCrate(f"file is also a directory: {name}")
+                    if key in explicit_directories:
+                        raise InvalidCrate(f"duplicate archive path: {name}")
+                    kinds[key] = "directory"
+                    explicit_directories.add(key)
                     continue
                 if not entry.isfile():
                     raise InvalidCrate(f"unsupported archive entry: {name}")
+                if kinds.get(key) == "directory":
+                    raise InvalidCrate(f"directory is also a file: {name}")
+                if kinds.get(key) == "file":
+                    raise InvalidCrate(f"duplicate archive path: {name}")
+                kinds[key] = "file"
                 source = package.extractfile(entry)
                 if source is None:
                     raise InvalidCrate(f"missing archive content: {name}")

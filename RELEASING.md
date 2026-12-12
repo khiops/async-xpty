@@ -26,9 +26,12 @@ arguments, files, shell history, and logs.
    available; otherwise select and validate a new candidate. A later advance
    of `main` does not invalidate an already qualified run on this SHA.
    Save the verified result as `ci-evidence.json` in the private directory:
-   `repository: "khiops/async-xpty"`, the actual `ref: "refs/heads/<branch>"`,
-   `event: "push"` or `"workflow_dispatch"`, `candidate_sha`, numeric `run_id` and
-   `attempt`, and `jobs` keyed by `linux`, `macos`, and `windows`. Each job has
+    `repository: "khiops/async-xpty"`, `workflow: "CI"`,
+    `conclusion: "success"`, the actual `ref: "refs/heads/<branch>"`,
+    `event: "push"` or `"workflow_dispatch"`, `candidate_sha`, numeric `run_id` and
+    `attempt`, and `jobs` keyed by `linux`, `macos`, and `windows`. The overall
+    run attempt must have succeeded, even if its coverage jobs passed before a
+    later cancellation. Each job has
    the same `run_id`, `attempt`, and `checkout_sha`, plus numeric `job_id`,
    `strict: true`, `conclusion: "success"`, and integer source-line `covered`
    and `total`. Compare this record with the retained complete job logs and
@@ -48,8 +51,11 @@ arguments, files, shell history, and logs.
 2. Run `cargo package --list --locked`. For each of two dry-runs, set both
    `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` to a separate, initially
    empty directory outside the checkout. Ensure neither
-   `CARGO_REGISTRY_TOKEN` nor `CARGO_REGISTRIES_CRATES_IO_TOKEN` nor another
-   registry credential is in the dry-run environment. Run:
+    `CARGO_REGISTRY_TOKEN` nor `CARGO_REGISTRIES_CRATES_IO_TOKEN` nor another
+    registry credential is in the dry-run environment. Use a separate
+    `CARGO_HOME` with no credentials file, credential helper, or credential
+    environment variable; inspect its configuration before running build
+    scripts. Run:
 
    ```text
    cargo publish --dry-run --locked --registry crates-io
@@ -66,7 +72,8 @@ arguments, files, shell history, and logs.
    `python tools/verify_crate.py verify --archive <second .crate> --crate
    async-xpty --version <version> --manifest <private>/package-files.json
    --checksum <second archive SHA-256>`. The helper reads without extracting
-   paths and rejects duplicates, links, unsafe paths and incomplete content.
+    paths and rejects duplicate or conflicting entries, links, parent traversal,
+    Windows-reserved names and invalid Windows path characters, and incomplete content.
    It refuses archives over 50 MiB compressed or 100 MiB uncompressed; review
    that bound if a later release genuinely needs a larger package.
    The file sets and hashes must agree. Check `.cargo_vcs_info.json` against
@@ -76,17 +83,31 @@ arguments, files, shell history, and logs.
 4. In a separate temporary consumer, compile the README quick start using
    `async-xpty = "=<version>"` plus a temporary `[patch.crates-io]` path to the
    freshly extracted package. This tests the packaged code and instructions
-   before the version exists in the public index. Remove the patch after the
+    before the version exists in the public index. Use the same tokenless
+    `CARGO_HOME` as the dry-runs. Remove the patch after the
    upload; a local override is never proof of public availability.
-5. Save `dry-runs.json` with two distinct output roots, complete redacted
-   command results, exit codes, expected warning, archive hashes, VCS SHA,
-   lockfile SHA and package-file manifest hash. Screen output for credentials
-   before storing it. Write immutable `preflight.json` in the private
-   directory with the fields
+ 5. Save `package-files.json` with `crate`, `version`, and a nonempty `files`
+    map from package-relative paths to SHA-256 values. It must include
+    `README.md`, `Cargo.lock`, and `.cargo_vcs_info.json`.
+    Save `dry-runs.json` with `package_list` equal to the names from
+    `cargo package --list --locked`, two `runs`, and a `consumer` result.
+    Each run records a distinct absolute `output_root` outside the checkout,
+    `exit_code: 0`, `warning: "aborting upload due to dry run"`,
+    `archive_sha256`, `manifest_sha256`, `lock_sha256`, and `vcs_sha`.
+    The consumer records `exit_code: 0`, the same `manifest_sha256`, and
+    `dependency: 'async-xpty = "=0.1.0"'`. Retain the complete redacted Cargo
+    and consumer command output alongside these records and inspect it;
+    the structured fields do not replace that inspection. Screen output for
+    credentials before storing it. Write immutable `preflight.json` in the
+    private directory with the fields
    `candidate_sha`, `crate`, `version`, `registry`, `lock_sha256`, and
    `manifest_sha256` (the hash of `package-files.json`), plus `tag`, `account`,
-   `ci_sha256` and `dry_runs_sha256`. Keep the proposed `release-notes.md`
-   there. Review all records. A changed receipt needs fresh approval.
+    `ci_sha256` and `dry_runs_sha256`. Start the proposed
+    `release-notes.md` from `RELEASE_NOTES_0.1.0.md` and keep the approved
+    copy in the private directory. The runner checks the structure and
+    cross-file identities; the maintainer verifies the saved results came
+    from the named commands and fresh output roots. Review all records.
+    A changed receipt needs fresh approval.
 
 ## 3. Approve and upload once
 
@@ -100,18 +121,30 @@ requires a new approval. The approval file contains no token.
 
 Before pushing the tag, recheck the complete approved preflight, registry
 name/version state, GitHub destination `khiops/async-xpty`, and clean checkout.
-Create an annotated signed `v<version>` tag and verify its signature with
-`git tag -v v<version>` against the approved maintainer key. Record its
-tag-object ID, signer fingerprint and peeled commit in the private record
-**before** pushing it. Then push only that tag to the verified repository.
+Run `python tools/publish_once.py --check-only --checkout <clean checkout>
+--authority <private directory>` without a token to validate the same dossier
+and checkout rules the upload uses, without creating an admission sentinel.
+Create an annotated signed `v<version>` tag with the approved candidate SHA
+as an explicit target, for example `git tag -s v0.1.0 -m "async-xpty 0.1.0"
+<approved SHA>`. Verify its signature with `git tag -v v<version>` against
+the approved maintainer key. Require `git rev-parse v<version>^{}` to equal
+the approved candidate SHA. Record its tag-object ID, signer fingerprint and
+peeled commit in the private record **before** pushing it. Then push only
+that tag to the verified repository.
 Read the remote tag object and peeled commit back after the push, even
 when the push reported success. If the remote tag already exists, continue
-only if its signed object and peeled commit match the record. An unavailable
+only if its signed object and peeled commit match the record and the peeled
+commit equals the approved candidate SHA. Recheck that equality before Cargo
+and before creating or reconciling the GitHub release. An unavailable
 or divergent read stops the upload; never replace a divergent tag. A later
 preflight failure stops the upload while leaving a valid pushed tag in place.
 
 Create a short-lived first-publication token in the approved crates.io
-account. Confirm the selected account before creating the token. Recheck that
+account. Confirm the selected account before creating the token. Use a fresh
+upload shell with no previous Cargo registry token or credential selected;
+pass only the token just created for this account as `CARGO_REGISTRY_TOKEN`.
+If its account provenance is uncertain, stop before invoking the runner.
+Recheck that
 the first crate name remains absent immediately before the upload; a present
 or indeterminate response stops. Supply the token only as
 `CARGO_REGISTRY_TOKEN` to the process running the
@@ -157,13 +190,15 @@ to confirm its rendered README shows the installation instructions.
 
 With GitHub write access that can see drafts, inspect both draft and
 published releases for the tag in `khiops/async-xpty`. Create the release
-only on confirmed absence, with the approved `release-notes.md`, explicit
-`--repo khiops/async-xpty`, and `--verify-tag`. An existing matching
+only on confirmed absence. Before creating it, rehash the local UTF-8 notes
+file and require the approved `notes_sha256`. Use that same file with
+`gh release create v<version> --repo khiops/async-xpty --verify-tag
+--notes-file <private>/release-notes.md`. An existing matching
 published release can be accepted; a draft, divergence, or unknown state
 stops for review. Read back the release body as a Unicode string through
 `gh release view v<version> --repo khiops/async-xpty --json body,tagName,isDraft,url`.
-First rehash the local UTF-8 notes file and compare it with the approved
-`notes_sha256`, then compare its Unicode text exactly with the remote body; a difference stops
+Rehash the local notes file again and compare its Unicode text exactly with
+the remote body; a difference stops
 for review. Read back the tag and URL too. Only then close
 issue #25 and read back its closed state.
 

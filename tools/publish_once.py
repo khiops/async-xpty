@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -116,6 +117,8 @@ def _git(repo: Path, *args: str) -> str:
 def _check_ci_evidence(evidence: dict[str, object], candidate: str) -> None:
     if (
         evidence.get("repository") != "khiops/async-xpty"
+        or evidence.get("workflow") != "CI"
+        or evidence.get("conclusion") != "success"
         or evidence.get("event") not in ("push", "workflow_dispatch")
         or evidence.get("candidate_sha") != candidate
         or not isinstance(evidence.get("ref"), str)
@@ -132,7 +135,7 @@ def _check_ci_evidence(evidence: dict[str, object], candidate: str) -> None:
         raise ReleaseRefused("CI evidence needs all three platforms")
     job_ids: set[int] = set()
     for platform, job in jobs.items():
-        if not isinstance(job, dict) or any(
+        if not isinstance(job, dict) or type(job.get("run_id")) is not int or type(job.get("attempt")) is not int or any(
             job.get(key) != value
             for key, value in (
                 ("run_id", run_id), ("attempt", attempt), ("checkout_sha", candidate),
@@ -146,6 +149,77 @@ def _check_ci_evidence(evidence: dict[str, object], candidate: str) -> None:
         covered, total = job.get("covered"), job.get("total")
         if any(type(value) is not int for value in (covered, total)) or total < 1 or covered < 0 or covered > total or covered * 10 < total * 9:
             raise ReleaseRefused(f"{platform} source coverage is below 90% or invalid")
+
+
+def _check_pre_child_history(events: list[dict[str, object]], attempt: int) -> None:
+    if len(events) != 2 * (attempt - 1):
+        raise ReleaseRefused("attempt ledger does not prove each earlier refusal")
+    for previous_attempt in range(1, attempt):
+        reserved, rejected = events[2 * (previous_attempt - 1) : 2 * previous_attempt]
+        if (
+            reserved.get("event") != "reserved"
+            or rejected.get("event") != "pre_child_rejected"
+            or reserved.get("attempt") != previous_attempt
+            or rejected.get("attempt") != previous_attempt
+            or not isinstance(reserved.get("approval_id"), str)
+            or rejected.get("approval_id") != reserved["approval_id"]
+        ):
+            raise ReleaseRefused("attempt ledger does not prove each earlier refusal")
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _check_package_receipts(repo: Path, authority: Path, approval: dict[str, object]) -> None:
+    manifest = json.loads((authority / "package-files.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or (manifest.get("crate"), manifest.get("version")) != (
+        approval["crate"], approval["version"]
+    ):
+        raise ReleaseRefused("package manifest identity is invalid")
+    files = manifest.get("files")
+    if not isinstance(files, dict) or not {"README.md", "Cargo.lock", ".cargo_vcs_info.json"}.issubset(files):
+        raise ReleaseRefused("package manifest is incomplete")
+    if not all(isinstance(name, str) and name and _is_sha256(digest) for name, digest in files.items()):
+        raise ReleaseRefused("package manifest has invalid file hashes")
+    if files["Cargo.lock"] != approval["lock_sha256"]:
+        raise ReleaseRefused("package manifest lockfile differs from approval")
+
+    receipts = json.loads((authority / "dry-runs.json").read_text(encoding="utf-8"))
+    if not isinstance(receipts, dict):
+        raise ReleaseRefused("dry-run receipts are invalid")
+    listed = receipts.get("package_list")
+    if not isinstance(listed, list) or not all(isinstance(name, str) for name in listed) or len(listed) != len(files) or set(listed) != set(files):
+        raise ReleaseRefused("dry-run receipts do not match the package list")
+    runs = receipts.get("runs")
+    if not isinstance(runs, list) or len(runs) != 2 or not all(isinstance(run, dict) for run in runs):
+        raise ReleaseRefused("dry-run receipts need two runs")
+    roots: set[Path] = set()
+    for run in runs:
+        root = run.get("output_root")
+        if not isinstance(root, str) or not Path(root).is_absolute() or Path(root).is_relative_to(repo):
+            raise ReleaseRefused("dry-run receipts need isolated output roots")
+        roots.add(Path(root))
+        if (
+            type(run.get("exit_code")) is not int
+            or run["exit_code"] != 0
+            or run.get("warning") != "aborting upload due to dry run"
+            or not _is_sha256(run.get("archive_sha256"))
+            or run.get("manifest_sha256") != approval["manifest_sha256"]
+            or run.get("lock_sha256") != approval["lock_sha256"]
+            or run.get("vcs_sha") != approval["candidate_sha"]
+        ):
+            raise ReleaseRefused("dry-run receipts are incomplete or inconsistent")
+    if len(roots) != 2:
+        raise ReleaseRefused("dry-run receipts reuse an output root")
+    consumer = receipts.get("consumer")
+    if not isinstance(consumer, dict) or (
+        type(consumer.get("exit_code")) is not int
+        or consumer["exit_code"] != 0
+        or consumer.get("manifest_sha256") != approval["manifest_sha256"]
+        or consumer.get("dependency") != f'{approval["crate"]} = "={approval["version"]}"'
+    ):
+        raise ReleaseRefused("dry-run receipts lack the packaged README consumer result")
 
 
 def _check_inputs(repo: Path, authority: Path, approval: dict[str, object]) -> None:
@@ -202,6 +276,7 @@ def _check_inputs(repo: Path, authority: Path, approval: dict[str, object]) -> N
         raise ReleaseRefused("dry-run receipts differ from the preflight")
     if preflight.get("ci_sha256") != approval.get("ci_sha256"):
         raise ReleaseRefused("CI evidence differs from the preflight")
+    _check_package_receipts(repo, authority, approval)
 
 
 def publish_once(
@@ -241,6 +316,13 @@ def publish_once(
                 raise ReleaseRefused("admission sentinel differs from the approval")
             if not events or events[-1].get("event") != "pre_child_rejected":
                 raise ReleaseRefused("an earlier attempt may have transmitted; verify only")
+            _check_pre_child_history(events, attempt)
+            previous_approval = events[-2].get("approval")
+            if not isinstance(previous_approval, dict) or (
+                previous_approval.get("dry_runs_sha256") == approval["dry_runs_sha256"]
+                or previous_approval.get("preflight_sha256") == approval["preflight_sha256"]
+            ):
+                raise ReleaseRefused("a fresh preflight and approval are required")
             if events[-1].get("attempt") != attempt - 1:
                 raise ReleaseRefused("a fresh sequential approval is required")
             if events[-1].get("approval_id") == approval["approval_id"]:
@@ -319,11 +401,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", required=True, type=Path)
     parser.add_argument("--authority", required=True, type=Path)
+    parser.add_argument("--check-only", action="store_true", help="validate approved preflight without a token or upload")
     args = parser.parse_args()
     try:
         approval = json.loads((args.authority / "approval.json").read_text(encoding="utf-8"))
         if not isinstance(approval, dict):
             raise ReleaseRefused("approval record is invalid")
+        if args.check_only:
+            _check_inputs(args.checkout.resolve(strict=True), args.authority.resolve(strict=True), approval)
+            print("Approved preflight is valid; no upload attempted")
+            return 0
         return publish_once(args.checkout, args.authority, approval)
     except (ReleaseRefused, OSError, subprocess.CalledProcessError, ValueError, KeyError) as error:
         print(f"Upload not started or result unverified: {error}", file=sys.stderr)

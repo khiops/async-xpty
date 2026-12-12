@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import json
 import multiprocessing
@@ -23,34 +24,26 @@ from tools import verify_crate
 SHA = "a" * 40
 
 
+def _digest_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _worker(
     checkout: str,
     authority: str,
     approval: dict[str, object],
+    cargo: str,
     start: multiprocessing.synchronize.Event,
-    release: multiprocessing.synchronize.Event,
     results: multiprocessing.Queue,
 ) -> None:
     os.environ["CARGO_REGISTRY_TOKEN"] = "test-token"
+    os.environ["XPTY_TEST_AUTHORITY"] = authority
     with mock.patch.object(publisher, "_git", side_effect=lambda _repo, *args: SHA if args[0] == "rev-parse" else ""), mock.patch.object(
-        publisher.shutil, "which", return_value=sys.executable
+        publisher.shutil, "which", return_value=cargo
     ):
         start.wait(10)
-
-        def fake_cargo(_command: list[str], _repo: Path, _env: dict[str, str]) -> int:
-            events = publisher._read_events(Path(authority) / "attempts.jsonl")
-            if [event["event"] for event in events] != ["reserved", "launching"]:
-                raise AssertionError("the durable reservation must precede Cargo")
-            if not (Path(authority) / "admission.json").is_file():
-                raise AssertionError("the admission sentinel must precede Cargo")
-            (Path(authority) / f"launched-{os.getpid()}").write_text("1", encoding="ascii")
-            release.wait(10)
-            return 0
-
         try:
-            result = publisher.publish_once(
-                Path(checkout), Path(authority), approval, launch=fake_cargo
-            )
+            result = publisher.publish_once(Path(checkout), Path(authority), approval)
             results.put(("completed", result))
         except publisher.ReleaseRefused as error:
             results.put(("refused", str(error)))
@@ -70,10 +63,45 @@ class PublishOnceTests(unittest.TestCase):
         )
         (self.checkout / "Cargo.lock").write_text("locked dependencies\n", encoding="utf-8")
         (self.authority / "release-notes.md").write_text("Release notes\n", encoding="utf-8")
-        (self.authority / "package-files.json").write_text('{"files":[]}', encoding="utf-8")
-        (self.authority / "dry-runs.json").write_text('{"runs":[]}', encoding="utf-8")
+        package_files = {
+            "README.md": hashlib.sha256(b"README example\n").hexdigest(),
+            "Cargo.lock": _digest_file(self.checkout / "Cargo.lock"),
+            ".cargo_vcs_info.json": hashlib.sha256(
+                json.dumps({"git": {"sha1": SHA}}).encode("utf-8")
+            ).hexdigest(),
+        }
+        (self.authority / "package-files.json").write_text(
+            json.dumps({"crate": "async-xpty", "version": "0.1.0", "files": package_files}),
+            encoding="utf-8",
+        )
+        manifest_hash = _digest_file(self.authority / "package-files.json")
+        (self.authority / "dry-runs.json").write_text(
+            json.dumps({
+                "package_list": list(package_files),
+                "runs": [
+                    {
+                        "output_root": str(root / f"dry-run-{number}"),
+                        "exit_code": 0,
+                        "warning": "aborting upload due to dry run",
+                        "archive_sha256": str(number) * 64,
+                        "manifest_sha256": manifest_hash,
+                        "lock_sha256": package_files["Cargo.lock"],
+                        "vcs_sha": SHA,
+                    }
+                    for number in (1, 2)
+                ],
+                "consumer": {
+                    "exit_code": 0,
+                    "manifest_sha256": manifest_hash,
+                    "dependency": 'async-xpty = "=0.1.0"',
+                },
+            }),
+            encoding="utf-8",
+        )
         evidence = {
             "repository": "khiops/async-xpty",
+            "workflow": "CI",
+            "conclusion": "success",
             "ref": "refs/heads/main",
             "event": "push",
             "candidate_sha": SHA,
@@ -102,11 +130,11 @@ class PublishOnceTests(unittest.TestCase):
             "tag": "v0.1.0",
             "account": "approved-owner",
             "candidate_sha": SHA,
-            "lock_sha256": publisher.sha256(self.checkout / "Cargo.lock"),
-            "manifest_sha256": publisher.sha256(self.authority / "package-files.json"),
-            "dry_runs_sha256": publisher.sha256(self.authority / "dry-runs.json"),
-            "ci_sha256": publisher.sha256(self.authority / "ci-evidence.json"),
-            "notes_sha256": publisher.sha256(self.authority / "release-notes.md"),
+            "lock_sha256": _digest_file(self.checkout / "Cargo.lock"),
+            "manifest_sha256": _digest_file(self.authority / "package-files.json"),
+            "dry_runs_sha256": _digest_file(self.authority / "dry-runs.json"),
+            "ci_sha256": _digest_file(self.authority / "ci-evidence.json"),
+            "notes_sha256": _digest_file(self.authority / "release-notes.md"),
             "attempt": 1,
             "approval_id": "approved-attempt-1",
         }
@@ -120,7 +148,7 @@ class PublishOnceTests(unittest.TestCase):
         (self.authority / "preflight.json").write_text(
             json.dumps(preflight), encoding="utf-8"
         )
-        self.approval["preflight_sha256"] = publisher.sha256(self.authority / "preflight.json")
+        self.approval["preflight_sha256"] = _digest_file(self.authority / "preflight.json")
         self.token = mock.patch.dict(os.environ, {"CARGO_REGISTRY_TOKEN": "test-token"})
         self.token.start()
         self.addCleanup(self.token.stop)
@@ -138,17 +166,47 @@ class PublishOnceTests(unittest.TestCase):
         evidence = json.loads(path.read_text(encoding="utf-8"))
         change(evidence)
         path.write_text(json.dumps(evidence), encoding="utf-8")
-        self.approval["ci_sha256"] = publisher.sha256(path)
+        self.approval["ci_sha256"] = _digest_file(path)
         preflight_path = self.authority / "preflight.json"
         preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
         preflight["ci_sha256"] = self.approval["ci_sha256"]
         preflight_path.write_text(json.dumps(preflight), encoding="utf-8")
-        self.approval["preflight_sha256"] = publisher.sha256(preflight_path)
+        self.approval["preflight_sha256"] = _digest_file(preflight_path)
+
+    def update_receipt(self, name: str, value: object, approval_key: str) -> None:
+        path = self.authority / name
+        path.write_text(json.dumps(value), encoding="utf-8")
+        self.approval[approval_key] = _digest_file(path)
+        preflight_path = self.authority / "preflight.json"
+        preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
+        preflight[approval_key] = self.approval[approval_key]
+        preflight_path.write_text(json.dumps(preflight), encoding="utf-8")
+        self.approval["preflight_sha256"] = _digest_file(preflight_path)
 
     def test_two_processes_admit_only_one_cargo_child(self) -> None:
+        fake_child = self.authority / "fake_cargo.py"
+        fake_child.write_text(
+            "import json, os, pathlib, sys, time\n"
+            "root = pathlib.Path(os.environ['XPTY_TEST_AUTHORITY'])\n"
+            "events = [json.loads(line) for line in (root / 'attempts.jsonl').read_text().splitlines()]\n"
+            "if [event['event'] for event in events] != ['reserved', 'launching'] or not (root / 'admission.json').is_file():\n"
+            "    sys.exit(31)\n"
+            "(root / ('launched-' + str(os.getpid()))).write_text('1')\n"
+            "deadline = time.monotonic() + 10\n"
+            "while not (root / 'release-child').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "sys.exit(0 if (root / 'release-child').exists() else 32)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            cargo = self.authority / "cargo.cmd"
+            cargo.write_text(f'@echo off\n"{sys.executable}" "{fake_child}"\n', encoding="ascii")
+        else:
+            cargo = self.authority / "cargo"
+            cargo.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_child}"\n', encoding="utf-8")
+            cargo.chmod(0o700)
         context = multiprocessing.get_context("spawn")
         start = context.Event()
-        release = context.Event()
         results = context.Queue()
         workers = [
             context.Process(
@@ -156,7 +214,7 @@ class PublishOnceTests(unittest.TestCase):
                 args=(
                     str(self.checkout), str(self.authority),
                     {**self.approval, "approval_id": f"caller-{index}"},
-                    start, release, results,
+                    str(cargo), start, results,
                 ),
             )
             for index in range(2)
@@ -171,11 +229,14 @@ class PublishOnceTests(unittest.TestCase):
             while not list(self.authority.glob("launched-*")) and time.monotonic() < deadline:
                 time.sleep(0.02)
             self.assertEqual(len(list(self.authority.glob("launched-*"))), 1)
+            with self.assertRaisesRegex(publisher.ReleaseRefused, "holds the lock"):
+                with publisher._exclusive_lock(self.authority / "release.lock"):
+                    pass
             loser = results.get(timeout=10)
             self.assertEqual(loser[0], "refused")
         finally:
             start.set()
-            release.set()
+            (self.authority / "release-child").write_text("1", encoding="ascii")
             for worker in started:
                 worker.join(timeout=10)
                 if worker.is_alive():
@@ -194,11 +255,31 @@ class PublishOnceTests(unittest.TestCase):
                 publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
         events = publisher._read_events(self.authority / "attempts.jsonl")
         self.assertEqual([event["event"] for event in events], ["reserved", "pre_child_rejected"])
+        receipts = json.loads((self.authority / "dry-runs.json").read_text(encoding="utf-8"))
+        for number, run in enumerate(receipts["runs"], start=1):
+            run["output_root"] = str(self.authority / f"repeat-dry-run-{number}")
+        self.update_receipt("dry-runs.json", receipts, "dry_runs_sha256")
         newer = {**self.approval, "attempt": 2, "approval_id": "approved-attempt-2"}
         self.assertEqual(
             publisher.publish_once(self.checkout, self.authority, newer, launch=lambda *_: 0), 0
         )
         self.assertEqual(len([event for event in publisher._read_events(self.authority / "attempts.jsonl") if event["event"] == "reserved"]), 2)
+
+    def test_pre_child_refusal_requires_fresh_preflight(self) -> None:
+        with mock.patch.object(
+            publisher, "_check_inputs", side_effect=[None, None, publisher.ReleaseRefused("changed")]
+        ):
+            with self.assertRaises(publisher.ReleaseRefused):
+                publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
+        newer = {**self.approval, "attempt": 2, "approval_id": "approved-attempt-2"}
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "fresh preflight"):
+            publisher.publish_once(self.checkout, self.authority, newer, launch=lambda *_: 0)
+
+    def test_json_format_change_invalidates_approved_bytes(self) -> None:
+        path = self.authority / "ci-evidence.json"
+        path.write_text(path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "CI evidence differs"):
+            publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
 
     def test_ambiguous_launch_never_retries(self) -> None:
         def failed_launch(*_args: object) -> int:
@@ -234,6 +315,18 @@ class PublishOnceTests(unittest.TestCase):
             publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
         self.assertFalse((self.authority / "admission.json").exists())
 
+    def test_approved_empty_manifest_refuses_before_sentinel(self) -> None:
+        self.update_receipt("package-files.json", {"files": {}}, "manifest_sha256")
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "package manifest"):
+            publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
+        self.assertFalse((self.authority / "admission.json").exists())
+
+    def test_approved_empty_dry_runs_refuse_before_sentinel(self) -> None:
+        self.update_receipt("dry-runs.json", {"runs": []}, "dry_runs_sha256")
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "dry-run receipts"):
+            publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
+        self.assertFalse((self.authority / "admission.json").exists())
+
     def test_sub90_ci_refuses_before_sentinel(self) -> None:
         self.update_ci(lambda evidence: evidence["jobs"]["macos"].update(covered=89))
         with self.assertRaisesRegex(publisher.ReleaseRefused, "below 90%"):
@@ -255,6 +348,18 @@ class PublishOnceTests(unittest.TestCase):
     def test_mixed_ci_attempt_refuses_before_sentinel(self) -> None:
         self.update_ci(lambda evidence: evidence["jobs"]["windows"].update(attempt=2))
         with self.assertRaisesRegex(publisher.ReleaseRefused, "strict result"):
+            publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
+        self.assertFalse((self.authority / "admission.json").exists())
+
+    def test_boolean_job_attempt_refuses_before_sentinel(self) -> None:
+        self.update_ci(lambda evidence: evidence["jobs"]["windows"].update(attempt=True))
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "strict result"):
+            publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
+        self.assertFalse((self.authority / "admission.json").exists())
+
+    def test_cancelled_ci_run_refuses_before_sentinel(self) -> None:
+        self.update_ci(lambda evidence: evidence.update(conclusion="cancelled"))
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "CI run"):
             publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
         self.assertFalse((self.authority / "admission.json").exists())
 
@@ -292,6 +397,19 @@ class PublishOnceTests(unittest.TestCase):
         )
         newer = {**self.approval, "attempt": 2, "approval_id": "approved-attempt-2"}
         with self.assertRaisesRegex(publisher.ReleaseRefused, "incomplete line"):
+            publisher.publish_once(self.checkout, self.authority, newer, launch=lambda *_: 0)
+
+    def test_orphan_pre_child_refusal_blocks_retry(self) -> None:
+        (self.authority / "admission.json").write_text(
+            json.dumps({"registry": "crates-io", "crate": "async-xpty", "version": "0.1.0"}),
+            encoding="utf-8",
+        )
+        (self.authority / "attempts.jsonl").write_text(
+            json.dumps({"event": "pre_child_rejected", "attempt": 1, "approval_id": "approved-attempt-1"}) + "\n",
+            encoding="utf-8",
+        )
+        newer = {**self.approval, "attempt": 2, "approval_id": "approved-attempt-2"}
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "attempt ledger"):
             publisher.publish_once(self.checkout, self.authority, newer, launch=lambda *_: 0)
 
     def test_reused_approval_identifier_refuses_retry(self) -> None:
@@ -347,6 +465,30 @@ class PublishOnceTests(unittest.TestCase):
         self.assertIn("Upload not started", result.stderr)
         self.assertFalse((self.authority / "admission.json").exists())
 
+    def test_cli_check_only_validates_without_token_or_reservation(self) -> None:
+        (self.authority / "approval.json").write_text(json.dumps(self.approval), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CARGO_REGISTRY_TOKEN": ""}), mock.patch.object(
+            sys, "argv",
+            ["publish_once.py", "--checkout", str(self.checkout), "--authority", str(self.authority), "--check-only"],
+        ):
+            self.assertEqual(publisher.main(), 0)
+        self.assertFalse((self.authority / "admission.json").exists())
+
+    def test_cli_check_only_refuses_dirty_checkout(self) -> None:
+        (self.authority / "approval.json").write_text(json.dumps(self.approval), encoding="utf-8")
+
+        def fake_git(_repo: Path, *args: str) -> str:
+            if args[0] == "status":
+                return " M README.md"
+            return SHA if args[0] == "rev-parse" else ""
+
+        with mock.patch.object(publisher, "_git", side_effect=fake_git), mock.patch.object(
+            sys, "argv",
+            ["publish_once.py", "--checkout", str(self.checkout), "--authority", str(self.authority), "--check-only"],
+        ):
+            self.assertEqual(publisher.main(), 1)
+        self.assertFalse((self.authority / "admission.json").exists())
+
     def test_cli_success_reserves_before_launching_cargo(self) -> None:
         (self.authority / "approval.json").write_text(json.dumps(self.approval), encoding="utf-8")
         child = mock.Mock()
@@ -378,8 +520,12 @@ class VerifyCrateTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.archive = Path(self.temporary.name) / "async-xpty-0.1.0.crate"
 
-    def make_archive(self, names: list[str], *, link: bool = False) -> None:
+    def make_archive(self, names: list[str], *, link: bool = False, directories: list[str] | None = None) -> None:
         with tarfile.open(self.archive, "w:gz") as package:
+            for name in directories or []:
+                entry = tarfile.TarInfo(name)
+                entry.type = tarfile.DIRTYPE
+                package.addfile(entry)
             for name in names:
                 entry = tarfile.TarInfo(name)
                 if link:
@@ -415,6 +561,22 @@ class VerifyCrateTests(unittest.TestCase):
         with self.assertRaisesRegex(verify_crate.InvalidCrate, "duplicate"):
             verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
 
+    def test_duplicate_root_directory_is_rejected(self) -> None:
+        self.make_archive(
+            ["async-xpty-0.1.0/README.md"],
+            directories=["async-xpty-0.1.0/", "async-xpty-0.1.0/"],
+        )
+        with self.assertRaisesRegex(verify_crate.InvalidCrate, "duplicate"):
+            verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
+
+    def test_file_cannot_also_be_a_directory(self) -> None:
+        self.make_archive(
+            ["async-xpty-0.1.0/README.md"],
+            directories=["async-xpty-0.1.0/README.md/nested/"],
+        )
+        with self.assertRaisesRegex(verify_crate.InvalidCrate, "file.*directory|directory.*file"):
+            verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
+
     def test_parent_path_is_rejected(self) -> None:
         self.make_archive(["async-xpty-0.1.0/../outside"])
         with self.assertRaisesRegex(verify_crate.InvalidCrate, "unsafe"):
@@ -442,7 +604,7 @@ class VerifyCrateTests(unittest.TestCase):
             verify_crate.archive_files(self.archive, "async-xpty", "0.1.0")
 
     def test_windows_reserved_archive_names_are_rejected(self) -> None:
-        for name in ("CON.txt", "folder/name.", "folder/C:outside"):
+        for name in ("CON.txt", "folder/name.", "folder/C:outside", "folder/name?bad", "folder/name*bad", "folder/name|bad"):
             with self.subTest(name=name):
                 self.make_archive([f"async-xpty-0.1.0/{name}"])
                 with self.assertRaisesRegex(verify_crate.InvalidCrate, "unsafe"):
