@@ -65,10 +65,26 @@ jobs:
       - run: cat coverage.json
       - run: cargo llvm-cov report --text --output-path coverage.txt --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
       - run: cat coverage.txt
-      # Temporary probe: check whether continuous profiles capture the fork child.
-      - name: Probe continuous Unix profiles
-        if: runner.os != 'Windows'
-        shell: bash
+
+  coverage-continuous-probe:
+    name: continuous coverage probe (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/continuous-probe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-llvm-cov --version 0.9.2 --locked
+        env:
+          RUSTFLAGS: ""
+      - shell: bash
         run: |
           export LLVM_PROFILE_FILE_NAME='%casync-xpty-%p-%m.profraw'
           export RUSTFLAGS="$RUSTFLAGS -C llvm-args=--runtime-counter-relocation"
@@ -77,10 +93,9 @@ jobs:
           fi
           profile_env=$(cargo llvm-cov show-env --sh)
           eval "$profile_env"
-          printf 'profile=%s target=%s flags=%s\n' "$LLVM_PROFILE_FILE" "${CARGO_TARGET_DIR:-unset}" "$RUSTFLAGS"
-          cargo llvm-cov clean --workspace
-          cargo test --all-targets
-          find target -name '*.profraw' -print
+          printf 'profile=%s target=%s flags=%s\n' "$LLVM_PROFILE_FILE" "$CARGO_TARGET_DIR" "$RUSTFLAGS"
+          cargo test --lib --test kill_tree
+          find "$CARGO_TARGET_DIR" -name '*.profraw' -print
           cargo llvm-cov report --json --output-path continuous.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
           cat continuous.json
 
