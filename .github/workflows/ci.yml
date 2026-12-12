@@ -75,6 +75,7 @@ jobs:
           eval "$profile_env"
           cargo test --lib --test kill_tree
           cargo llvm-cov report --json --output-path coverage.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
+          python -c 'import json; d=json.load(open("coverage.json", encoding="utf-8"))["data"][0]; print("Unix zero-count segment starts (diagnostic, not line totals):", sorted({(s[0], s[1]) for f in d["files"] if f["filename"].endswith("/src/unix.rs") for s in f["segments"] if s[2] == 0 and s[3]}))'
           python .github/scripts/check_coverage.py --platform "${{ runner.os }}" --report coverage.json --repo-root . --profiles "$CARGO_TARGET_DIR"
       - if: runner.os == 'Windows'
         shell: pwsh
