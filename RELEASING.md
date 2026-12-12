@@ -86,16 +86,19 @@ arguments, files, shell history, and logs.
     before the version exists in the public index. Use the same tokenless
     `CARGO_HOME` as the dry-runs. Remove the patch after the
    upload; a local override is never proof of public availability.
- 5. Save `package-files.json` with `crate`, `version`, and a nonempty `files`
+5. Save `package-files.json` with `crate`, `version`, and a nonempty `files`
     map from package-relative paths to SHA-256 values. It must include
     `README.md`, `Cargo.lock`, and `.cargo_vcs_info.json`.
     Save `dry-runs.json` with `package_list` equal to the names from
     `cargo package --list --locked`, two `runs`, and a `consumer` result.
-    Each run records a distinct absolute `output_root` outside the checkout,
+    Each run records a distinct absolute `output_root` outside the checkout.
+    Keep both output directories available through the upload precheck; aliases
+    and reused directories from earlier attempts are refused. Each run records
     `exit_code: 0`, `warning: "aborting upload due to dry run"`,
     `archive_sha256`, `manifest_sha256`, `lock_sha256`, and `vcs_sha`.
     The consumer records `exit_code: 0`, the same `manifest_sha256`, and
-    `dependency: 'async-xpty = "=0.1.0"'`. Retain the complete redacted Cargo
+    `dependency: 'async-xpty = "=<version>"'` (for example,
+    `async-xpty = "=0.1.0"`). Retain the complete redacted Cargo
     and consumer command output alongside these records and inspect it;
     the structured fields do not replace that inspection. Screen output for
     credentials before storing it. Write immutable `preflight.json` in the
@@ -127,7 +130,8 @@ and checkout rules the upload uses, without creating an admission sentinel.
 Create an annotated signed `v<version>` tag with the approved candidate SHA
 as an explicit target, for example `git tag -s v0.1.0 -m "async-xpty 0.1.0"
 <approved SHA>`. Verify its signature with `git tag -v v<version>` against
-the approved maintainer key. Require `git rev-parse v<version>^{}` to equal
+ the approved maintainer key. Require
+ `git rev-parse --verify "refs/tags/v<version>^{commit}"` to equal
 the approved candidate SHA. Record its tag-object ID, signer fingerprint and
 peeled commit in the private record **before** pushing it. Then push only
 that tag to the verified repository.
@@ -158,15 +162,19 @@ python tools/publish_once.py --checkout <clean checkout> --authority <private di
 ```
 
 The runner checks the approved checkout and hashes, acquires an exclusive
-lock, records one fixed admission sentinel before invoking Cargo, and waits
-for it while the runner remains alive. A second caller cannot launch another
+ lock, records one fixed admission sentinel before invoking Cargo, and waits
+ for it while the runner remains alive. Ctrl+C does not interrupt the runner's
+ launch or wait after admission; Cargo may still receive the signal. The live
+ runner retains the lock until the child finishes and records its result.
+ A second caller cannot launch another
 upload. A crash or uncertain result keeps the sentinel; it is never deleted
 to retry. The runner permits a
 new numbered attempt only after its **own** pre-child refusal is recorded,
 the former runner is inert, the full preflight is repeated, and the maintainer
- has approved a new `approval_id` and attempt number. The new dry-run and
- preflight hashes must differ from the prior attempt; changing only the
- approval ID is insufficient. Once Cargo launch has
+ has approved a new `approval_id` and attempt number. The new dry-run output
+ roots must differ from all earlier attempts, and the new dry-run and
+ preflight hashes must differ from the prior attempt. Changing only the
+ approval ID or JSON formatting is insufficient. Once Cargo launch has
 been attempted, even an exception or a timeout is ambiguous. A registry 404
 after that point does not authorize another upload.
 

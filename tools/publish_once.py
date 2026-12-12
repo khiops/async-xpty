@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tomllib
@@ -163,15 +164,20 @@ def _check_pre_child_history(events: list[dict[str, object]], attempt: int) -> N
             or rejected.get("attempt") != previous_attempt
             or not isinstance(reserved.get("approval_id"), str)
             or rejected.get("approval_id") != reserved["approval_id"]
+            or not isinstance(reserved.get("dry_run_roots"), list)
+            or len(reserved["dry_run_roots"]) != 2
+            or not all(isinstance(root, str) for root in reserved["dry_run_roots"])
+            or len(set(reserved["dry_run_roots"])) != 2
         ):
             raise ReleaseRefused("attempt ledger does not prove each earlier refusal")
 
 
-def _is_sha256(value: object) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+def _is_sha256(value: object, *, allow_uppercase: bool = False) -> bool:
+    digits = r"[0-9a-fA-F]{64}" if allow_uppercase else r"[0-9a-f]{64}"
+    return isinstance(value, str) and re.fullmatch(digits, value) is not None
 
 
-def _check_package_receipts(repo: Path, authority: Path, approval: dict[str, object]) -> None:
+def _check_package_receipts(repo: Path, authority: Path, approval: dict[str, object]) -> tuple[str, str]:
     manifest = json.loads((authority / "package-files.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or (manifest.get("crate"), manifest.get("version")) != (
         approval["crate"], approval["version"]
@@ -194,23 +200,26 @@ def _check_package_receipts(repo: Path, authority: Path, approval: dict[str, obj
     runs = receipts.get("runs")
     if not isinstance(runs, list) or len(runs) != 2 or not all(isinstance(run, dict) for run in runs):
         raise ReleaseRefused("dry-run receipts need two runs")
-    roots: set[Path] = set()
+    roots: list[str] = []
     for run in runs:
         root = run.get("output_root")
-        if not isinstance(root, str) or not Path(root).is_absolute() or Path(root).is_relative_to(repo):
+        if not isinstance(root, str) or not Path(root).is_absolute():
             raise ReleaseRefused("dry-run receipts need isolated output roots")
-        roots.add(Path(root))
+        resolved_root = Path(root).resolve(strict=True)
+        if not resolved_root.is_dir() or resolved_root.is_relative_to(repo):
+            raise ReleaseRefused("dry-run receipts need isolated output roots")
+        roots.append(os.path.normcase(str(resolved_root)))
         if (
             type(run.get("exit_code")) is not int
             or run["exit_code"] != 0
             or run.get("warning") != "aborting upload due to dry run"
-            or not _is_sha256(run.get("archive_sha256"))
+            or not _is_sha256(run.get("archive_sha256"), allow_uppercase=True)
             or run.get("manifest_sha256") != approval["manifest_sha256"]
             or run.get("lock_sha256") != approval["lock_sha256"]
             or run.get("vcs_sha") != approval["candidate_sha"]
         ):
             raise ReleaseRefused("dry-run receipts are incomplete or inconsistent")
-    if len(roots) != 2:
+    if len(set(roots)) != 2:
         raise ReleaseRefused("dry-run receipts reuse an output root")
     consumer = receipts.get("consumer")
     if not isinstance(consumer, dict) or (
@@ -220,6 +229,7 @@ def _check_package_receipts(repo: Path, authority: Path, approval: dict[str, obj
         or consumer.get("dependency") != f'{approval["crate"]} = "={approval["version"]}"'
     ):
         raise ReleaseRefused("dry-run receipts lack the packaged README consumer result")
+    return roots[0], roots[1]
 
 
 def _check_inputs(repo: Path, authority: Path, approval: dict[str, object]) -> None:
@@ -229,6 +239,10 @@ def _check_inputs(repo: Path, authority: Path, approval: dict[str, object]) -> N
         raise ReleaseRefused("approval names another authority directory")
     if approval.get("registry") != "crates-io":
         raise ReleaseRefused("the approved registry must be crates-io")
+    if type(approval.get("attempt")) is not int or approval["attempt"] < 1:
+        raise ReleaseRefused("approval needs a positive attempt number")
+    if not isinstance(approval.get("approval_id"), str) or not approval["approval_id"]:
+        raise ReleaseRefused("approval needs an identifier")
     manifest = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))
     package = manifest["package"]
     if (package["name"], package["version"]) != (
@@ -292,11 +306,7 @@ def publish_once(
     if not os.environ.get("CARGO_REGISTRY_TOKEN"):
         raise ReleaseRefused("CARGO_REGISTRY_TOKEN is required for the upload")
     _check_inputs(repo, authority, approval)
-    attempt = approval.get("attempt")
-    if type(attempt) is not int or attempt < 1:
-        raise ReleaseRefused("approval needs a positive attempt number")
-    if not isinstance(approval.get("approval_id"), str) or not approval["approval_id"]:
-        raise ReleaseRefused("approval needs an identifier")
+    attempt = approval["attempt"]
     cargo = shutil.which("cargo")
     if cargo is None:
         raise ReleaseRefused("cargo is required")
@@ -304,6 +314,7 @@ def publish_once(
     events_path = authority / "attempts.jsonl"
     with _exclusive_lock(authority / "release.lock"):
         _check_inputs(repo, authority, approval)
+        roots = _check_package_receipts(repo, authority, approval)
         events = _read_events(events_path)
         if any(event.get("event") == "reserved" and event.get("approval_id") == approval["approval_id"] for event in events):
             raise ReleaseRefused("approval identifier was already used")
@@ -317,6 +328,14 @@ def publish_once(
             if not events or events[-1].get("event") != "pre_child_rejected":
                 raise ReleaseRefused("an earlier attempt may have transmitted; verify only")
             _check_pre_child_history(events, attempt)
+            previous_roots = {
+                root
+                for event in events
+                if event.get("event") == "reserved"
+                for root in event.get("dry_run_roots", [])
+            }
+            if any(root in previous_roots for root in roots):
+                raise ReleaseRefused("a fresh preflight and output roots are required")
             previous_approval = events[-2].get("approval")
             if not isinstance(previous_approval, dict) or (
                 previous_approval.get("dry_runs_sha256") == approval["dry_runs_sha256"]
@@ -349,6 +368,7 @@ def publish_once(
                 "event": "reserved",
                 "attempt": attempt,
                 "approval_id": approval["approval_id"],
+                "dry_run_roots": list(roots),
                 "approval": {
                     key: approval[key]
                     for key in (
@@ -386,13 +406,21 @@ def publish_once(
             {"event": "launching", "attempt": attempt, "approval_id": approval["approval_id"]},
         )
         if launch is None:
-            child = subprocess.Popen(command, cwd=repo, env=env)
-            while True:
-                try:
-                    exit_code = child.wait()
-                    break
-                except KeyboardInterrupt:
-                    print("Cargo may still be publishing; waiting under the release lock", file=sys.stderr)
+            previous_handler = signal.getsignal(signal.SIGINT)
+            def defer_interrupt(_signum: int, _frame: object) -> None:
+                # The admission is already irreversible; finish waiting under the lock.
+                pass
+            signal.signal(signal.SIGINT, defer_interrupt)
+            try:
+                child = subprocess.Popen(command, cwd=repo, env=env)
+                while True:
+                    try:
+                        exit_code = child.wait()
+                        break
+                    except KeyboardInterrupt:
+                        continue
+            finally:
+                signal.signal(signal.SIGINT, previous_handler)
         else:
             exit_code = launch(command, repo, env)
         _append_event(

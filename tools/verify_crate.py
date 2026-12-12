@@ -16,6 +16,24 @@ class InvalidCrate(Exception):
     """The archive cannot be used as release evidence."""
 
 
+_WINDOWS_DEVICES = {
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"COM{number}" for number in "123456789¹²³"),
+    *(f"LPT{number}" for number in "123456789¹²³"),
+}
+
+
+def _unsafe_windows_part(part: str) -> bool:
+    base = part.split(".", 1)[0].rstrip(" ").upper()
+    return (
+        part in ("", ".", "..")
+        or part[-1] in (" ", ".")
+        or any(char in part for char in '<>:"|?*')
+        or any(ord(char) < 32 for char in part)
+        or base in _WINDOWS_DEVICES
+    )
+
+
 def archive_files(archive: Path, crate: str, version: str) -> tuple[dict[str, str], str]:
     if archive.stat().st_size > 50 * 1024 * 1024:
         raise InvalidCrate("compressed archive exceeds 50 MiB")
@@ -37,7 +55,7 @@ def archive_files(archive: Path, crate: str, version: str) -> tuple[dict[str, st
         raise InvalidCrate("uncompressed archive exceeds 100 MiB")
     prefix = f"{crate}-{version}/"
     files: dict[str, str] = {}
-    kinds: dict[str, str] = {}
+    kinds: dict[str, tuple[str, str]] = {}
     explicit_directories: set[str] = set()
     root_seen = False
     try:
@@ -55,40 +73,36 @@ def archive_files(archive: Path, crate: str, version: str) -> tuple[dict[str, st
                     raise InvalidCrate(f"unsafe archive path: {name}")
                 relative = name[len(prefix) :].rstrip("/")
                 parts = relative.split("/")
-                if not relative or "\\" in relative or any(
-                    part in ("", ".", "..")
-                    or part[-1] in (" ", ".")
-                    or any(char in part for char in '<>:"|?*')
-                    or any(ord(char) < 32 for char in part)
-                    or part.split(".", 1)[0].upper() in {
-                        "CON", "PRN", "AUX", "NUL",
-                        *(f"COM{number}" for number in range(1, 10)),
-                        *(f"LPT{number}" for number in range(1, 10)),
-                    }
-                    for part in parts
-                ):
+                if not relative or "\\" in relative or any(_unsafe_windows_part(part) for part in parts):
                     raise InvalidCrate(f"unsafe archive path: {name}")
                 for depth in range(1, len(parts)):
-                    parent = "/".join(parts[:depth]).casefold()
-                    if kinds.get(parent) == "file":
+                    parent_name = "/".join(parts[:depth])
+                    parent = parent_name.casefold()
+                    prior = kinds.get(parent)
+                    if prior is not None and prior[0] == "file":
                         raise InvalidCrate(f"file is also a directory: {name}")
-                    kinds[parent] = "directory"
+                    if prior is not None and prior[1] != parent_name:
+                        raise InvalidCrate(f"conflicting directory spelling: {name}")
+                    kinds[parent] = ("directory", parent_name)
                 key = relative.casefold()
+                prior = kinds.get(key)
                 if entry.isdir():
-                    if kinds.get(key) == "file":
+                    if prior is not None and prior[0] == "file":
                         raise InvalidCrate(f"file is also a directory: {name}")
+                    if prior is not None and prior[1] != relative:
+                        raise InvalidCrate(f"conflicting directory spelling: {name}")
                     if key in explicit_directories:
                         raise InvalidCrate(f"duplicate archive path: {name}")
-                    kinds[key] = "directory"
+                    kinds[key] = ("directory", relative)
                     explicit_directories.add(key)
                     continue
                 if not entry.isfile():
                     raise InvalidCrate(f"unsupported archive entry: {name}")
-                if kinds.get(key) == "directory":
+                if prior is not None and prior[0] == "directory":
                     raise InvalidCrate(f"directory is also a file: {name}")
-                if kinds.get(key) == "file":
+                if prior is not None and prior[0] == "file":
                     raise InvalidCrate(f"duplicate archive path: {name}")
-                kinds[key] = "file"
+                kinds[key] = ("file", relative)
                 source = package.extractfile(entry)
                 if source is None:
                     raise InvalidCrate(f"missing archive content: {name}")
