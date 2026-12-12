@@ -85,9 +85,12 @@ def _read_events(path: Path) -> list[dict[str, object]]:
     if not path.exists():
         return []
     try:
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     except (ValueError, UnicodeError) as error:
         raise ReleaseRefused("attempt ledger is incomplete or invalid") from error
+    if not all(isinstance(event, dict) for event in events):
+        raise ReleaseRefused("attempt ledger is incomplete or invalid")
+    return events
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -103,6 +106,35 @@ def _git(repo: Path, *args: str) -> str:
         text=True,
     )
     return result.stdout.strip()
+
+
+def _check_ci_evidence(evidence: dict[str, object], candidate: str) -> None:
+    if (
+        evidence.get("repository") != "khiops/async-xpty"
+        or evidence.get("ref") != "refs/heads/main"
+        or evidence.get("event") not in ("push", "workflow_dispatch")
+        or evidence.get("candidate_sha") != candidate
+    ):
+        raise ReleaseRefused("CI run does not identify this main candidate")
+    run_id = evidence.get("run_id")
+    attempt = evidence.get("attempt")
+    if any(type(value) is not int or value < 1 for value in (run_id, attempt)):
+        raise ReleaseRefused("CI run identity is incomplete")
+    jobs = evidence.get("jobs")
+    if not isinstance(jobs, dict) or set(jobs) != {"linux", "macos", "windows"}:
+        raise ReleaseRefused("CI evidence needs all three platforms")
+    for platform, job in jobs.items():
+        if not isinstance(job, dict) or any(
+            job.get(key) != value
+            for key, value in (
+                ("run_id", run_id), ("attempt", attempt), ("checkout_sha", candidate),
+                ("conclusion", "success"),
+            )
+        ) or job.get("strict") is not True or type(job.get("job_id")) is not int or job["job_id"] < 1:
+            raise ReleaseRefused(f"{platform} CI identity or strict result is invalid")
+        covered, total = job.get("covered"), job.get("total")
+        if any(type(value) is not int for value in (covered, total)) or total < 1 or covered < 0 or covered > total or covered * 10 < total * 9:
+            raise ReleaseRefused(f"{platform} source coverage is below 90% or invalid")
 
 
 def _check_inputs(repo: Path, authority: Path, approval: dict[str, object]) -> None:
@@ -131,12 +163,30 @@ def _check_inputs(repo: Path, authority: Path, approval: dict[str, object]) -> N
         raise ReleaseRefused("package manifest differs from the approval")
     if sha256(authority / "release-notes.md") != approval.get("notes_sha256"):
         raise ReleaseRefused("release notes differ from the approval")
+    if sha256(authority / "dry-runs.json") != approval.get("dry_runs_sha256"):
+        raise ReleaseRefused("dry-run receipts differ from the approval")
+    if sha256(authority / "ci-evidence.json") != approval.get("ci_sha256"):
+        raise ReleaseRefused("CI evidence differs from the approval")
+    if approval.get("tag") != f"v{package['version']}":
+        raise ReleaseRefused("tag differs from the package version")
+    if not isinstance(approval.get("account"), str) or not approval["account"]:
+        raise ReleaseRefused("approved crates.io account is required")
     preflight = json.loads((authority / "preflight.json").read_text(encoding="utf-8"))
-    for key in ("candidate_sha", "lock_sha256", "crate", "version", "registry"):
+    evidence = json.loads((authority / "ci-evidence.json").read_text(encoding="utf-8"))
+    if not isinstance(preflight, dict):
+        raise ReleaseRefused("preflight record is invalid")
+    if not isinstance(evidence, dict):
+        raise ReleaseRefused("CI evidence is invalid")
+    _check_ci_evidence(evidence, approval["candidate_sha"])
+    for key in ("candidate_sha", "lock_sha256", "crate", "version", "registry", "tag", "account"):
         if preflight.get(key) != approval.get(key):
             raise ReleaseRefused(f"preflight {key} differs from the approval")
     if preflight.get("manifest_sha256") != approval.get("manifest_sha256"):
         raise ReleaseRefused("package manifest differs from the approval")
+    if preflight.get("dry_runs_sha256") != approval.get("dry_runs_sha256"):
+        raise ReleaseRefused("dry-run receipts differ from the preflight")
+    if preflight.get("ci_sha256") != approval.get("ci_sha256"):
+        raise ReleaseRefused("CI evidence differs from the preflight")
 
 
 def publish_once(
@@ -165,7 +215,15 @@ def publish_once(
     with _exclusive_lock(authority / "release.lock"):
         _check_inputs(repo, authority, approval)
         events = _read_events(events_path)
+        if any(event.get("event") == "reserved" and event.get("approval_id") == approval["approval_id"] for event in events):
+            raise ReleaseRefused("approval identifier was already used")
         if sentinel.exists():
+            try:
+                previous = json.loads(sentinel.read_text(encoding="utf-8"))
+            except (ValueError, UnicodeError) as error:
+                raise ReleaseRefused("admission sentinel is incomplete or invalid") from error
+            if previous != {"registry": "crates-io", "crate": approval["crate"], "version": approval["version"]}:
+                raise ReleaseRefused("admission sentinel differs from the approval")
             if not events or events[-1].get("event") != "pre_child_rejected":
                 raise ReleaseRefused("an earlier attempt may have transmitted; verify only")
             if events[-1].get("attempt") != attempt - 1:
@@ -190,7 +248,19 @@ def publish_once(
                 _fsync_directory(authority)
         _append_event(
             events_path,
-            {"event": "reserved", "attempt": attempt, "approval_id": approval["approval_id"]},
+            {
+                "event": "reserved",
+                "attempt": attempt,
+                "approval_id": approval["approval_id"],
+                "approval": {
+                    key: approval[key]
+                    for key in (
+                        "candidate_sha", "crate", "version", "registry", "tag", "account",
+                        "lock_sha256", "manifest_sha256", "dry_runs_sha256", "ci_sha256",
+                        "notes_sha256", "preflight_sha256",
+                    )
+                },
+            },
         )
         try:
             _check_inputs(repo, authority, approval)
@@ -237,6 +307,8 @@ def main() -> int:
     args = parser.parse_args()
     try:
         approval = json.loads((args.authority / "approval.json").read_text(encoding="utf-8"))
+        if not isinstance(approval, dict):
+            raise ReleaseRefused("approval record is invalid")
         return publish_once(args.checkout, args.authority, approval)
     except (ReleaseRefused, OSError, subprocess.CalledProcessError, ValueError, KeyError) as error:
         print(f"Upload not started or result unverified: {error}", file=sys.stderr)
