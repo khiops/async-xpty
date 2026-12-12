@@ -75,9 +75,12 @@ jobs:
           if [ "$RUNNER_OS" = 'macOS' ]; then
             export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x4000 -C link-arg=-Wl,-sectalign,__DATA,__llvm_prf_bits,0x4000 -C link-arg=-Wl,-sectalign,__DATA,__llvm_prf_data,0x4000"
           fi
-          source <(cargo llvm-cov show-env --sh)
+          profile_env=$(cargo llvm-cov show-env --sh)
+          eval "$profile_env"
+          printf 'profile=%s target=%s flags=%s\n' "$LLVM_PROFILE_FILE" "${CARGO_TARGET_DIR:-unset}" "$RUSTFLAGS"
           cargo llvm-cov clean --workspace
           cargo test --all-targets
+          find target -name '*.profraw' -print
           cargo llvm-cov report --json --output-path continuous.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
           cat continuous.json
 
