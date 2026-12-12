@@ -344,6 +344,26 @@ mod unix {
         assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn kill_tree_handles_a_child_that_exited_before_wait() -> io::Result<()> {
+        let mut process = CommandBuilder::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .await?;
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            process.reader().read_to_end(&mut output),
+        )
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        assert!(output.is_empty(), "the fixture unexpectedly wrote output");
+        process.kill_tree()?;
+        assert_eq!(process.wait().await?.code(), Some(0));
+        Ok(())
+    }
 }
 
 #[cfg(windows)]

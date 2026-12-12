@@ -6,6 +6,7 @@ async fn conpty_cmd_survives_3s() {
     use tokio::time::{timeout, Duration};
     let cmd = CommandBuilder::new("cmd.exe").arg("/k").size(80, 24);
     let mut proc = cmd.spawn().await.expect("spawn failed");
+    assert!(proc.pid() > 0, "spawn must expose the child's process ID");
     let mut reader = proc.reader();
     let mut all_output = Vec::new();
     let mut buf = vec![0u8; 4096];
@@ -61,6 +62,10 @@ async fn conpty_writer_reaches_shell() {
     let mut proc = cmd.spawn().await.expect("spawn failed");
     let mut reader = proc.reader();
     let mut writer = proc.writer();
+    writer
+        .shutdown()
+        .await
+        .expect("PTY writer shutdown must leave the input stream usable");
     let acknowledgement = b"\r\nXPTY_WRITER_ACK_3";
     let mut output = Vec::new();
 
@@ -166,10 +171,11 @@ async fn cleared_environment_still_launches_with_explicit_values() {
             "/d",
             "/q",
             "/c",
-            "if defined USERNAME (echo XPTY_INHERITED) else echo XPTY_CLEARED&echo %XPTY_EXPLICIT%",
+            "if defined USERNAME (echo XPTY_INHERITED) else echo XPTY_CLEARED&echo %XPTY_EXPLICIT%&echo %PATH%",
         ])
         .env_clear()
         .env("XPTY_EXPLICIT", "XPTY_PRESENT")
+        .env("PATH", "XPTY_CUSTOM_PATH")
         .spawn()
         .await
         .expect("launch with a cleared environment");
@@ -193,6 +199,8 @@ async fn cleared_environment_still_launches_with_explicit_values() {
     let text = String::from_utf8_lossy(&output);
     assert!(text.contains("XPTY_CLEARED"), "{text}");
     assert!(text.contains("XPTY_PRESENT"), "{text}");
+    assert!(text.contains("XPTY_CUSTOM_PATH"), "{text}");
+    assert!(text.to_ascii_lowercase().contains("system32"), "{text}");
     assert!(!text.contains("XPTY_INHERITED"), "{text}");
 }
 

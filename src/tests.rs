@@ -49,6 +49,7 @@ async fn test_write_input() {
     let pty = CommandBuilder::new("/bin/sh").spawn().await.unwrap();
 
     let mut writer = pty.writer();
+    writer.shutdown().await.unwrap();
     writer.write_all(b"echo test123\n").await.unwrap();
 
     // Give the shell time to execute and echo
@@ -71,17 +72,55 @@ async fn test_write_input() {
     pty.kill().ok();
 }
 
-/// SC-04: Resize the PTY without error.
+/// SC-04: The child observes both requested dimensions after a resize.
 #[tokio::test]
 async fn test_resize() {
-    let pty = CommandBuilder::new("/bin/sh").spawn().await.unwrap();
+    let mut pty = CommandBuilder::new("/bin/sh")
+        .arg("-c")
+        .arg("stty size; read line; stty size")
+        .size(80, 24)
+        .spawn()
+        .await
+        .unwrap();
+    let mut reader = pty.reader();
+    let mut output = Vec::new();
+    let mut buf = [0_u8; 128];
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !output
+            .windows(b"24 80\r\n".len())
+            .any(|part| part == b"24 80\r\n")
+        {
+            let read = reader.read(&mut buf).await?;
+            if read == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            output.extend_from_slice(&buf[..read]);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .expect("initial PTY size timed out")
+    .expect("initial PTY size failed");
     pty.resize(PtySize {
-        cols: 120,
-        rows: 40,
+        cols: 101,
+        rows: 39,
     })
     .await
     .unwrap();
-    pty.kill().ok();
+    pty.writer().write_all(b"\n").await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        reader.read_to_end(&mut output),
+    )
+    .await
+    .expect("resized PTY output timed out")
+    .expect("resized PTY output failed");
+    assert!(
+        output.ends_with(b"39 101\r\n"),
+        "child did not observe both resized dimensions: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(pty.wait().await.unwrap().code(), Some(0));
 }
 
 /// SC-05: Exit code is propagated correctly.
