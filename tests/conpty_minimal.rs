@@ -385,3 +385,88 @@ fn exit_status_reports_code_and_signal() {
     assert!(!signal.success());
     assert_eq!(signal.to_string(), "signal 9");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn replacing_reader_preserves_unread_output() {
+    use async_xpty::CommandBuilder;
+    use std::io;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration};
+
+    let mut process = CommandBuilder::new("cmd.exe")
+        .args(["/d", "/q", "/c", "echo BEGIN_XPTY_READER_REPLACEMENT_24"])
+        .spawn()
+        .await
+        .expect("spawn test shell");
+    let outcome: io::Result<(Vec<u8>, Vec<u8>)> = async {
+        let mut first = process.reader();
+        let mut prefix = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let mut byte = [0u8; 1];
+                let count = first.read(&mut byte).await?;
+                if count == 0 {
+                    return Err(io::Error::other("output ended before the marker"));
+                }
+                prefix.push(byte[0]);
+                if prefix.ends_with(b"BEGIN_X") {
+                    return Ok::<(), io::Error>(());
+                }
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+        drop(first);
+
+        let mut replacement = process.reader();
+        let mut remaining = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match replacement.read(&mut chunk).await {
+                    Ok(0) => return Ok::<(), io::Error>(()),
+                    Ok(count) => remaining.extend_from_slice(&chunk[..count]),
+                    Err(error) if error.raw_os_error() == Some(109) => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+        timeout(Duration::from_secs(5), process.wait())
+            .await
+            .map_err(io::Error::other)??;
+        Ok((prefix, remaining))
+    }
+    .await;
+    if outcome.is_err() {
+        process.kill_tree().ok();
+        timeout(Duration::from_secs(5), process.wait()).await.ok();
+    }
+    let (prefix, remaining) = outcome.expect("reader replacement fixture failed");
+
+    let mut combined = prefix;
+    combined.extend_from_slice(&remaining);
+    assert!(
+        remaining.starts_with(b"PTY_READER_REPLACEMENT_24"),
+        "replacement reader lost the marker suffix: {:?}",
+        String::from_utf8_lossy(&combined)
+    );
+    assert_eq!(
+        combined
+            .windows(b"BEGIN_XPTY_READER_REPLACEMENT_24".len())
+            .filter(|part| *part == b"BEGIN_XPTY_READER_REPLACEMENT_24")
+            .count(),
+        1,
+        "replacement reader replayed or lost the marker"
+    );
+    assert_eq!(
+        remaining
+            .windows(b"PTY_READER_REPLACEMENT_24".len())
+            .filter(|part| *part == b"PTY_READER_REPLACEMENT_24")
+            .count(),
+        1,
+        "replacement reader replayed the marker suffix"
+    );
+}
