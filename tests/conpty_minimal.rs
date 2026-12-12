@@ -101,6 +101,7 @@ async fn conpty_writer_reaches_shell() {
 #[tokio::test]
 async fn replacing_reader_preserves_unread_output() {
     use async_xpty::CommandBuilder;
+    use std::io;
     use tokio::io::AsyncReadExt;
     use tokio::time::{timeout, Duration};
 
@@ -109,50 +110,52 @@ async fn replacing_reader_preserves_unread_output() {
         .spawn()
         .await
         .expect("spawn test shell");
-    let mut first = process.reader();
-    let mut prefix = Vec::new();
-    let first_result = timeout(Duration::from_secs(5), async {
-        loop {
-            let mut byte = [0u8; 1];
-            let count = first.read(&mut byte).await.expect("first read failed");
-            assert_eq!(count, 1, "output ended before the marker");
-            prefix.push(byte[0]);
-            if prefix.ends_with(b"BEGIN_X") {
-                break;
+    let outcome: io::Result<(Vec<u8>, Vec<u8>)> = async {
+        let mut first = process.reader();
+        let mut prefix = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let mut byte = [0u8; 1];
+                let count = first.read(&mut byte).await?;
+                if count == 0 {
+                    return Err(io::Error::other("output ended before the marker"));
+                }
+                prefix.push(byte[0]);
+                if prefix.ends_with(b"BEGIN_X") {
+                    return Ok::<(), io::Error>(());
+                }
             }
-        }
-    })
-    .await;
-    if first_result.is_err() {
-        process.kill_tree().ok();
-    }
-    first_result.expect("first read timed out");
-    drop(first);
-
-    let mut replacement = process.reader();
-    let mut remaining = Vec::new();
-    let result = timeout(Duration::from_secs(5), async {
-        let mut chunk = [0u8; 1024];
-        loop {
-            match replacement.read(&mut chunk).await {
-                Ok(0) => return Ok::<(), std::io::Error>(()),
-                Ok(count) => remaining.extend_from_slice(&chunk[..count]),
-                Err(error) if error.raw_os_error() == Some(109) => return Ok(()),
-                Err(error) => return Err(error),
-            }
-        }
-    })
-    .await;
-    if result.is_err() {
-        process.kill_tree().ok();
-    }
-    result
-        .expect("replacement read timed out")
-        .expect("replacement read failed");
-    timeout(Duration::from_secs(5), process.wait())
+        })
         .await
-        .expect("test shell did not exit")
-        .expect("failed to wait for test shell");
+        .map_err(io::Error::other)??;
+        drop(first);
+
+        let mut replacement = process.reader();
+        let mut remaining = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match replacement.read(&mut chunk).await {
+                    Ok(0) => return Ok::<(), io::Error>(()),
+                    Ok(count) => remaining.extend_from_slice(&chunk[..count]),
+                    Err(error) if error.raw_os_error() == Some(109) => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+        timeout(Duration::from_secs(5), process.wait())
+            .await
+            .map_err(io::Error::other)??;
+        Ok((prefix, remaining))
+    }
+    .await;
+    if outcome.is_err() {
+        process.kill_tree().ok();
+        timeout(Duration::from_secs(5), process.wait()).await.ok();
+    }
+    let (prefix, remaining) = outcome.expect("reader replacement fixture failed");
 
     let mut combined = prefix;
     combined.extend_from_slice(&remaining);
