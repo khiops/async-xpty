@@ -89,8 +89,6 @@ Run `cargo doc --no-deps --open` from a checkout for the full API reference.
   target. A warning records both native failures when the initial attempt and
   the fallback fail. When the fallback succeeds, the first failure is logged at
   debug level. The events include the failing steps and Windows error codes.
-- **macOS Ctrl+C** may fail to deliver `SIGINT` to the PTY child. See
-  [issue #1](https://github.com/khiops/async-xpty/issues/1).
 
 ## License
 
