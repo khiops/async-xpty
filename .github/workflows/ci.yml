@@ -65,6 +65,21 @@ jobs:
       - run: cat coverage.json
       - run: cargo llvm-cov report --text --output-path coverage.txt --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
       - run: cat coverage.txt
+      # Temporary probe: check whether continuous profiles capture the fork child.
+      - name: Probe continuous Unix profiles
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export LLVM_PROFILE_FILE_NAME='%casync-xpty-%p-%m.profraw'
+          export RUSTFLAGS="$RUSTFLAGS -C llvm-args=--runtime-counter-relocation"
+          if [ "$RUNNER_OS" = 'macOS' ]; then
+            export RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x4000 -C link-arg=-Wl,-sectalign,__DATA,__llvm_prf_bits,0x4000 -C link-arg=-Wl,-sectalign,__DATA,__llvm_prf_data,0x4000"
+          fi
+          source <(cargo llvm-cov show-env --sh)
+          cargo llvm-cov clean --workspace
+          cargo test --all-targets
+          cargo llvm-cov report --json --output-path continuous.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
+          cat continuous.json
 
   windows-cross-lint:
     name: clippy (windows target, from linux)
