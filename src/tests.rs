@@ -159,6 +159,22 @@ async fn test_builder_argument_environment_and_initial_size() {
     assert_eq!(output, b"A=first|second|third;E=one|two|three;S=37 103\r\n");
 }
 
+#[tokio::test]
+async fn test_missing_working_directory_returns_enoent() {
+    let missing = std::env::temp_dir().join(format!(
+        "async-xpty-missing-directory-{}",
+        std::process::id()
+    ));
+    assert!(!missing.exists(), "fixture directory unexpectedly exists");
+    let error = CommandBuilder::new("/bin/sh")
+        .current_dir(missing)
+        .spawn()
+        .await
+        .err()
+        .expect("spawn should refuse a missing working directory");
+    assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+}
+
 /// SC-08: Spawning a non-existent program returns an error.
 #[tokio::test]
 async fn test_spawn_nonexistent() {
@@ -401,6 +417,7 @@ fn test_exit_status_api() {
     assert!(s.success());
     assert_eq!(s.code(), Some(0));
     assert_eq!(s.signal(), None);
+    assert_eq!(s.to_string(), "exit code 0");
 
     let s = crate::ExitStatus::from_code(1);
     assert!(!s.success());
@@ -409,6 +426,7 @@ fn test_exit_status_api() {
     assert_eq!(s.code(), None);
     assert_eq!(s.signal(), Some(9));
     assert!(!s.success());
+    assert_eq!(s.to_string(), "signal 9");
 }
 
 /// Verify `PtySize` default.
