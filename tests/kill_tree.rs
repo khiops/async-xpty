@@ -350,7 +350,7 @@ mod windows {
     use std::time::{Duration, Instant};
 
     use async_xpty::{CommandBuilder, PtyProcess};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -358,6 +358,17 @@ mod windows {
     };
 
     const GRANDCHILD_PID_FILE_ENV: &str = "ASYNC_XPTY_GRANDCHILD_PID_FILE";
+    const GRANDCHILD_TEST_EXE_ENV: &str = "ASYNC_XPTY_GRANDCHILD_TEST_EXE";
+
+    #[test]
+    fn grandchild_fixture() {
+        let Ok(path) = std::env::var(GRANDCHILD_PID_FILE_ENV) else {
+            return;
+        };
+        std::fs::write(path, format!("{}\n", std::process::id()))
+            .expect("grandchild fixture must report its PID");
+        std::thread::sleep(Duration::from_secs(30));
+    }
 
     /// Ensures a spawned fixture is terminated even when its test returns early
     /// or panics. Explicit cleanup is still performed so failures are reported.
@@ -444,6 +455,7 @@ mod windows {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match std::fs::read_to_string(path) {
+                Ok(contents) if !contents.ends_with('\n') => {}
                 Ok(contents) => match contents.trim().parse() {
                     Ok(pid) => return Ok(pid),
                     Err(_) if Instant::now() < deadline => {}
@@ -455,8 +467,7 @@ mod windows {
                     }
                 },
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                // PowerShell briefly opens the PID file without sharing read
-                // access while Set-Content replaces its contents.
+                // A writer may briefly hold the file without read sharing.
                 Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {}
                 Err(error) => {
                     return Err(io::Error::new(
@@ -475,6 +486,28 @@ mod windows {
         }
     }
 
+    async fn reported_pid_or_pty_error(process: &PtyProcess, path: &Path) -> io::Result<u32> {
+        match read_reported_pid(path).await {
+            Ok(pid) => Ok(pid),
+            Err(error) => {
+                let mut output = Vec::new();
+                let mut reader = process.reader().take(4096);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    reader.read_to_end(&mut output),
+                )
+                .await;
+                Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}; PTY output: {:?}",
+                        String::from_utf8_lossy(&output)
+                    ),
+                ))
+            }
+        }
+    }
+
     #[tokio::test]
     async fn pid_reader_waits_for_temporary_sharing_violation() -> io::Result<()> {
         let path = grandchild_pid_file();
@@ -483,14 +516,17 @@ mod windows {
             .truncate(true)
             .share_mode(0)
             .open(&path)?;
-        locked.write_all(b"1234")?;
+        locked.write_all(b"123")?;
+        let updated_path = path.clone();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             drop(locked);
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::write(updated_path, b"1234\n")
         });
 
         let result = read_reported_pid(&path).await;
-        release.join().unwrap();
+        release.join().unwrap()?;
         std::fs::remove_file(&path)?;
         assert_eq!(result?, 1234);
         Ok(())
@@ -639,10 +675,13 @@ mod windows {
     #[tokio::test]
     async fn kill_tree_terminates_a_cmd_started_grandchild() -> io::Result<()> {
         let pid_file = grandchild_pid_file();
+        let test_exe = std::env::current_exe()?;
         let process = CommandBuilder::new("cmd.exe")
+            .arg("/D")
             .arg("/Q")
             .arg("/K")
             .env(GRANDCHILD_PID_FILE_ENV, pid_file.to_string_lossy())
+            .env(GRANDCHILD_TEST_EXE_ENV, test_exe.to_string_lossy())
             .spawn()
             .await?;
         let mut cleanup = ProcessCleanup::new(process);
@@ -650,16 +689,20 @@ mod windows {
         let result = async {
             let mut writer = cleanup.process().writer();
             // Omitting `/b` makes `start` create a separate console. The
-            // PowerShell child is therefore not a pseudoconsole client, but it
+            // test child is therefore not a pseudoconsole client, but it
             // still inherits the cmd process's job.
             writer
                 .write_all(
-                    b"start \"\" powershell.exe -NoProfile -WindowStyle Hidden -Command \"$PID | Set-Content -NoNewline -Encoding ascii $env:ASYNC_XPTY_GRANDCHILD_PID_FILE; Start-Sleep -Seconds 30\"\r\n",
+                    b"start \"\" \"%ASYNC_XPTY_GRANDCHILD_TEST_EXE%\" --exact windows::grandchild_fixture --nocapture\r\n",
                 )
                 .await?;
             writer.flush().await?;
             drop(writer);
-            let grandchild_pid = read_reported_pid(&grandchild_cleanup.pid_file).await?;
+            let grandchild_pid = reported_pid_or_pty_error(
+                cleanup.process(),
+                &grandchild_cleanup.pid_file,
+            )
+            .await?;
             grandchild_cleanup.arm(grandchild_pid)?;
             if !grandchild_cleanup.is_alive()? {
                 return Err(io::Error::other(
@@ -685,10 +728,13 @@ mod windows {
     #[tokio::test]
     async fn kill_tree_after_wait_terminates_a_cmd_started_grandchild() -> io::Result<()> {
         let pid_file = grandchild_pid_file();
+        let test_exe = std::env::current_exe()?;
         let process = CommandBuilder::new("cmd.exe")
+            .arg("/D")
             .arg("/Q")
             .arg("/K")
             .env(GRANDCHILD_PID_FILE_ENV, pid_file.to_string_lossy())
+            .env(GRANDCHILD_TEST_EXE_ENV, test_exe.to_string_lossy())
             .spawn()
             .await?;
         let mut cleanup = ProcessCleanup::new(process);
@@ -699,12 +745,16 @@ mod windows {
             // pseudoconsole, while inheriting cmd's job membership.
             writer
                 .write_all(
-                    b"start \"\" powershell.exe -NoProfile -WindowStyle Hidden -Command \"$PID | Set-Content -NoNewline -Encoding ascii $env:ASYNC_XPTY_GRANDCHILD_PID_FILE; Start-Sleep -Seconds 30\"\r\nexit\r\n",
+                    b"start \"\" \"%ASYNC_XPTY_GRANDCHILD_TEST_EXE%\" --exact windows::grandchild_fixture --nocapture\r\nexit\r\n",
                 )
                 .await?;
             writer.flush().await?;
             drop(writer);
-            let grandchild_pid = read_reported_pid(&grandchild_cleanup.pid_file).await?;
+            let grandchild_pid = reported_pid_or_pty_error(
+                cleanup.process(),
+                &grandchild_cleanup.pid_file,
+            )
+            .await?;
             grandchild_cleanup.arm(grandchild_pid)?;
 
             cleanup.process_mut().wait().await?;
