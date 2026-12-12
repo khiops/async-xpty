@@ -119,6 +119,7 @@ async fn live_readers_share_tail_before_next_chunk() {
     let mut next = [0u8; 3];
     first.read_exact(&mut next).await.unwrap();
     assert_eq!(&next, b"1m\xff");
+    assert_eq!(second.read(&mut byte).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -189,8 +190,9 @@ async fn abandoned_pending_reader_does_not_hold_output_state() {
     assert!(Pin::new(&mut second)
         .poll_read(&mut second_context, &mut ReadBuf::new(&mut second_byte))
         .is_pending());
+    let wakes_before_send = second_wakes.0.load(Ordering::SeqCst);
     sender.send(Ok(b"Z".to_vec())).await.unwrap();
-    assert!(second_wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(second_wakes.0.load(Ordering::SeqCst) > wakes_before_send);
     let mut read_buf = ReadBuf::new(&mut second_byte);
     assert!(Pin::new(&mut second)
         .poll_read(&mut second_context, &mut read_buf)

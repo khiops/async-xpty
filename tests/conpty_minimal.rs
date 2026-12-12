@@ -105,25 +105,28 @@ async fn replacing_reader_preserves_unread_output() {
     use tokio::time::{timeout, Duration};
 
     let mut process = CommandBuilder::new("cmd.exe")
-        .args(["/d", "/q", "/c", "echo XPTY_READER_REPLACEMENT_24"])
+        .args(["/d", "/q", "/c", "echo BEGIN_XPTY_READER_REPLACEMENT_24"])
         .spawn()
         .await
         .expect("spawn test shell");
     let mut first = process.reader();
     let mut prefix = Vec::new();
-    timeout(Duration::from_secs(5), async {
+    let first_result = timeout(Duration::from_secs(5), async {
         loop {
             let mut byte = [0u8; 1];
             let count = first.read(&mut byte).await.expect("first read failed");
             assert_eq!(count, 1, "output ended before the marker");
             prefix.push(byte[0]);
-            if byte[0] == b'X' {
+            if prefix.ends_with(b"BEGIN_X") {
                 break;
             }
         }
     })
-    .await
-    .expect("first read timed out");
+    .await;
+    if first_result.is_err() {
+        process.kill_tree().ok();
+    }
+    first_result.expect("first read timed out");
     drop(first);
 
     let mut replacement = process.reader();
@@ -160,11 +163,19 @@ async fn replacing_reader_preserves_unread_output() {
     );
     assert_eq!(
         combined
-            .windows(b"XPTY_READER_REPLACEMENT_24".len())
-            .filter(|part| *part == b"XPTY_READER_REPLACEMENT_24")
+            .windows(b"BEGIN_XPTY_READER_REPLACEMENT_24".len())
+            .filter(|part| *part == b"BEGIN_XPTY_READER_REPLACEMENT_24")
             .count(),
         1,
         "replacement reader replayed or lost the marker"
+    );
+    assert_eq!(
+        remaining
+            .windows(b"PTY_READER_REPLACEMENT_24".len())
+            .filter(|part| *part == b"PTY_READER_REPLACEMENT_24")
+            .count(),
+        1,
+        "replacement reader replayed the marker suffix"
     );
 }
 

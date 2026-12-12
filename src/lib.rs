@@ -165,7 +165,8 @@ impl PtyProcess {
     /// PTY master.
     ///
     /// Multiple calls return reader handles for the same output stream. Bytes
-    /// consumed by one handle are not replayed to the others.
+    /// consumed by one handle are not replayed to the others; unread bytes
+    /// remain available when a reader is replaced.
     pub fn reader(&self) -> PtyReader {
         PtyReader {
             inner: self.inner.reader(),
@@ -228,7 +229,8 @@ impl PtyProcess {
     }
 }
 
-/// Async reader for the PTY output stream.
+/// Async reader for the PTY output stream. Unread bytes remain available to a
+/// replacement reader.
 ///
 /// Implements [`tokio::io::AsyncRead`].
 pub struct PtyReader {
