@@ -100,6 +100,7 @@ async fn conpty_writer_reaches_shell() {
 #[cfg(windows)]
 async fn exit_before_first_wait(cancel_first: bool) {
     use async_xpty::CommandBuilder;
+    use std::io;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::time::{timeout, Duration};
 
@@ -108,43 +109,47 @@ async fn exit_before_first_wait(cancel_first: bool) {
         .spawn()
         .await
         .expect("spawn test shell");
-    if cancel_first {
-        assert!(
-            timeout(Duration::from_millis(40), process.wait())
+    let outcome: io::Result<_> = async {
+        if cancel_first
+            && timeout(Duration::from_millis(40), process.wait())
                 .await
-                .is_err(),
-            "test shell exited before wait cancellation"
-        );
-    }
-
-    let mut writer = process.writer();
-    timeout(Duration::from_secs(2), writer.write_all(b"exit 23\r\n"))
-        .await
-        .expect("sending exit command timed out")
-        .expect("send exit command");
-    let mut reader = process.reader();
-    timeout(Duration::from_secs(5), async {
-        let mut chunk = [0; 1024];
-        loop {
-            match reader.read(&mut chunk).await {
-                Ok(0) => return Ok::<(), std::io::Error>(()),
-                Err(error) if error.raw_os_error() == Some(109) => {
-                    // Closing ConPTY can end the output pipe with ERROR_BROKEN_PIPE.
-                    return Ok(());
-                }
-                Ok(_) => {}
-                Err(error) => return Err(error),
-            }
+                .is_ok()
+        {
+            return Err(io::Error::other("test shell exited before cancellation"));
         }
-    })
-    .await
-    .expect("ConPTY did not close after shell exit")
-    .expect("read ConPTY output");
 
-    let status = timeout(Duration::from_secs(1), process.wait())
+        let mut writer = process.writer();
+        timeout(Duration::from_secs(2), writer.write_all(b"exit 23\r\n"))
+            .await
+            .map_err(io::Error::other)??;
+        let mut reader = process.reader();
+        timeout(Duration::from_secs(5), async {
+            let mut chunk = [0; 1024];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) => return Ok::<(), io::Error>(()),
+                    Err(error) if error.raw_os_error() == Some(109) => {
+                        // Closing ConPTY can end the output pipe with ERROR_BROKEN_PIPE.
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        })
         .await
-        .expect("wait did not observe the already-exited child")
-        .expect("wait failed");
+        .map_err(io::Error::other)??;
+
+        timeout(Duration::from_secs(1), process.wait())
+            .await
+            .map_err(io::Error::other)?
+    }
+    .await;
+    if outcome.is_err() {
+        process.kill_tree().ok();
+        timeout(Duration::from_secs(5), process.wait()).await.ok();
+    }
+    let status = outcome.expect("first wait after exit failed");
     assert_eq!(status.code(), Some(23));
 }
 

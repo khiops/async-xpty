@@ -19,9 +19,13 @@ async fn closed_exit_channel_returns_error() {
     let (sender, mut receiver) = watch::channel(None::<SharedExit>);
     drop(sender);
 
-    let error = wait_for_published_exit(&mut receiver)
-        .await
-        .expect_err("closed watcher channel must fail");
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_published_exit(&mut receiver),
+    )
+    .await
+    .expect("closed watcher channel did not stop waiting")
+    .expect_err("closed watcher channel must fail");
     assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
 }
 
