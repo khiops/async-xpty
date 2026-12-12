@@ -120,6 +120,7 @@ async fn live_readers_share_tail_before_next_chunk() {
     assert_eq!(&next, b"1m\xff");
     drop(sender);
     assert_eq!(second.read(&mut byte).await.unwrap(), 0);
+    assert_eq!(first.read(&mut byte).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -150,28 +151,38 @@ async fn replacement_drains_tail_before_native_error_and_eof() {
             Some(code)
         );
         assert_eq!(replacement.read(&mut byte).await.unwrap(), 0);
+        let mut third = process.reader();
+        assert_eq!(third.read(&mut byte).await.unwrap(), 0);
     }
 }
 
 #[tokio::test]
 async fn reader_drains_accepted_bytes_after_process_owner_drops() {
-    let (process, sender) = controlled_process().await;
-    sender.send(Ok(b"AB".to_vec())).await.unwrap();
-    sender.send(Ok(b"CD".to_vec())).await.unwrap();
+    for close_before_drop in [false, true] {
+        let (process, sender) = controlled_process().await;
+        sender.send(Ok(b"AB".to_vec())).await.unwrap();
+        sender.send(Ok(b"CD".to_vec())).await.unwrap();
 
-    let mut reader = process.reader();
-    let mut first = [0u8; 1];
-    reader.read_exact(&mut first).await.unwrap();
-    assert_eq!(&first, b"A");
-    drop(process);
-    let mut rest = [0u8; 3];
-    tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut rest))
-        .await
-        .expect("reader outlived process but did not finish")
-        .expect("reader failed after process dropped");
-    assert_eq!(&rest, b"BCD");
-    drop(sender);
-    assert_eq!(reader.read(&mut first).await.unwrap(), 0);
+        let mut reader = process.reader();
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"A");
+        let sender = if close_before_drop {
+            drop(sender);
+            None
+        } else {
+            Some(sender)
+        };
+        drop(process);
+        let mut rest = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut rest))
+            .await
+            .expect("reader outlived process but did not finish")
+            .expect("reader failed after process dropped");
+        assert_eq!(&rest, b"BCD");
+        drop(sender);
+        assert_eq!(reader.read(&mut first).await.unwrap(), 0);
+    }
 }
 
 #[tokio::test]
