@@ -47,6 +47,8 @@ jobs:
   coverage:
     name: coverage (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -56,36 +58,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
       - run: cargo install cargo-llvm-cov --version 0.9.2 --locked
         env:
           RUSTFLAGS: ""
-      # Temporary inventory of executable source lines by platform.
-      - run: cargo llvm-cov --all-targets --json --output-path coverage.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
-      - run: cat coverage.json
-      - run: cargo llvm-cov report --text --output-path coverage.txt --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
-      - run: cat coverage.txt
-
-  coverage-continuous-probe:
-    name: continuous coverage probe (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/continuous-probe
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo install cargo-llvm-cov --version 0.9.2 --locked
-        env:
-          RUSTFLAGS: ""
-      - shell: bash
+      - if: runner.os != 'Windows'
+        shell: bash
         run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/async-xpty-coverage"
+          test ! -e "$CARGO_TARGET_DIR"
           export LLVM_PROFILE_FILE_NAME='%casync-xpty-%p-%m.profraw'
           export RUSTFLAGS="$RUSTFLAGS -C llvm-args=--runtime-counter-relocation"
           if [ "$RUNNER_OS" = 'macOS' ]; then
@@ -93,11 +73,23 @@ jobs:
           fi
           profile_env=$(cargo llvm-cov show-env --sh)
           eval "$profile_env"
-          printf 'profile=%s target=%s flags=%s\n' "$LLVM_PROFILE_FILE" "$CARGO_TARGET_DIR" "$RUSTFLAGS"
           cargo test --lib --test kill_tree
-          find "$CARGO_TARGET_DIR" -name '*.profraw' -print
-          cargo llvm-cov report --json --output-path continuous.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
-          cat continuous.json
+          cargo llvm-cov report --json --output-path coverage.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
+          python .github/scripts/check_coverage.py --platform "${{ runner.os }}" --report coverage.json --repo-root . --profiles "$CARGO_TARGET_DIR"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'async-xpty-coverage'
+          if (Test-Path -LiteralPath $env:CARGO_TARGET_DIR) { throw 'coverage target is not fresh' }
+          $profileEnv = cargo llvm-cov show-env --pwsh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Invoke-Expression ($profileEnv -join "`n")
+          cargo test --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo llvm-cov report --json --output-path coverage.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .github/scripts/check_coverage.py --platform Windows --report coverage.json --repo-root . --profiles $env:CARGO_TARGET_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   windows-cross-lint:
     name: clippy (windows target, from linux)
