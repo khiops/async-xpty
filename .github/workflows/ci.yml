@@ -75,8 +75,6 @@ jobs:
           eval "$profile_env"
           cargo test --lib --test kill_tree
           cargo llvm-cov report --json --output-path coverage.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
-          cargo llvm-cov report --text --output-path coverage.txt --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
-          awk -F'|' '/\/src\/.*\.rs:$/ {file=$0} $2 ~ /^[[:space:]]*0[[:space:]]*$/ {print file " " $1 ": " $3}' coverage.txt
           python .github/scripts/check_coverage.py --platform "${{ runner.os }}" --report coverage.json --repo-root . --profiles "$CARGO_TARGET_DIR"
       - if: runner.os == 'Windows'
         shell: pwsh
