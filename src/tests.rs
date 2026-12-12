@@ -11,6 +11,42 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{CommandBuilder, PtySize};
 
+#[test]
+fn rejected_spawn_releases_pty_descriptors() {
+    const PROBE_ENV: &str = "ASYNC_XPTY_REJECTED_SPAWN_PROBE";
+    if std::env::var_os(PROBE_ENV).is_none() {
+        // Count descriptors in a subprocess so parallel tests cannot change them.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::rejected_spawn_releases_pty_descriptors"])
+            .env(PROBE_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated spawn probe failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let before = std::fs::read_dir("/dev/fd").unwrap().count();
+    let error = runtime
+        .block_on(CommandBuilder::new("/bin/sh").arg("bad\0argument").spawn())
+        .err()
+        .expect("an argument containing NUL must be rejected");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        std::fs::read_dir("/dev/fd").unwrap().count(),
+        before,
+        "rejected spawn retained PTY descriptors"
+    );
+}
+
 /// SC-01: Basic PTY spawn returns a valid PID.
 #[tokio::test]
 async fn test_spawn_pty() {
