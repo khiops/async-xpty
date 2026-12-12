@@ -336,6 +336,12 @@ mod unix {
             .kill_tree()
             .expect_err("kill_tree after wait must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let error = process.kill().expect_err("kill after wait must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let error = process.wait().await.expect_err("repeat wait must fail");
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
         Ok(())
     }
 }
