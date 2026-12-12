@@ -150,10 +150,26 @@ async fn test_spawn_nonexistent() {
 async fn test_ctrl_c_signal() {
     let mut pty = CommandBuilder::new("/bin/sh")
         .arg("-c")
-        .arg("sleep 60")
+        .arg("ps -o pid,pgid,tpgid,command -p $$; stty -a; echo READY; sleep 60")
         .spawn()
         .await
         .unwrap();
+
+    let mut reader = pty.reader();
+    let mut diagnostic = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !diagnostic.windows(5).any(|window| window == b"READY") {
+            let mut chunk = [0; 2048];
+            let n = reader.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            diagnostic.extend_from_slice(&chunk[..n]);
+        }
+    })
+    .await
+    .expect("shell did not print diagnostics");
+    eprintln!("PTY_DIAGNOSTIC {}", String::from_utf8_lossy(&diagnostic));
 
     // Wait for the shell (and sleep) to be running
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -161,8 +177,14 @@ async fn test_ctrl_c_signal() {
     let mut writer = pty.writer();
     writer.write_all(b"\x03").await.unwrap();
 
-    let status = tokio::time::timeout(std::time::Duration::from_secs(5), pty.wait())
-        .await
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), pty.wait()).await;
+    if result.is_err() {
+        pty.kill_tree().ok();
+        tokio::time::timeout(std::time::Duration::from_secs(2), pty.wait())
+            .await
+            .ok();
+    }
+    let status = result
         .expect("wait timed out after Ctrl+C")
         .expect("wait error");
 
