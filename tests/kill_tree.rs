@@ -349,7 +349,7 @@ mod windows {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use async_xpty::{CommandBuilder, PtyProcess};
+    use async_xpty::{CommandBuilder, KillTreeScope, PtyProcess};
     use tokio::io::AsyncWriteExt;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
@@ -669,6 +669,54 @@ mod windows {
 
             cleanup.process().kill_tree()?;
             cleanup.process_mut().wait().await?;
+            wait_until_gone(grandchild_pid, grandchild_cleanup.process_handle()).await?;
+            cleanup.disarm();
+            Ok(())
+        }
+        .await;
+        let cleanup_result = combine_cleanup(
+            cleanup.cleanup(),
+            grandchild_cleanup.cleanup(),
+            "grandchild cleanup",
+        );
+        combine_cleanup(result, cleanup_result, "process cleanup")
+    }
+
+    #[tokio::test]
+    async fn direct_kill_leaves_contained_grandchild_until_tree_cleanup() -> io::Result<()> {
+        let pid_file = grandchild_pid_file();
+        let process = CommandBuilder::new("cmd.exe")
+            .arg("/Q")
+            .arg("/K")
+            .env(GRANDCHILD_PID_FILE_ENV, pid_file.to_string_lossy())
+            .spawn()
+            .await?;
+        let mut cleanup = ProcessCleanup::new(process);
+        let mut grandchild_cleanup = GrandchildCleanup::new(pid_file);
+        let result = async {
+            if cleanup.process().kill_tree_scope() != KillTreeScope::WholeTree {
+                return Err(io::Error::other("fixture needs Windows job containment"));
+            }
+            let mut writer = cleanup.process().writer();
+            writer
+                .write_all(
+                    b"start \"\" powershell.exe -NoProfile -WindowStyle Hidden -Command \"$PID | Set-Content -NoNewline -Encoding ascii $env:ASYNC_XPTY_GRANDCHILD_PID_FILE; Start-Sleep -Seconds 30\"\r\n",
+                )
+                .await?;
+            writer.flush().await?;
+            drop(writer);
+            let grandchild_pid = read_reported_pid(&grandchild_cleanup.pid_file).await?;
+            grandchild_cleanup.arm(grandchild_pid)?;
+            if !grandchild_cleanup.is_alive()? {
+                return Err(io::Error::other("grandchild ended before direct kill"));
+            }
+
+            cleanup.process().kill()?;
+            cleanup.process_mut().wait().await?;
+            if !grandchild_cleanup.is_alive()? {
+                return Err(io::Error::other("direct kill also ended the grandchild"));
+            }
+            cleanup.process().kill_tree()?;
             wait_until_gone(grandchild_pid, grandchild_cleanup.process_handle()).await?;
             cleanup.disarm();
             Ok(())
