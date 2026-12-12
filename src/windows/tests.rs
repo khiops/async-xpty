@@ -77,17 +77,22 @@ async fn replacing_reader_preserves_known_chunk_once() {
 #[tokio::test]
 async fn retained_reader_drains_known_chunk_without_replay() {
     let (process, sender) = controlled_process().await;
-    sender.send(Ok(b"ABCD".to_vec())).await.unwrap();
+    sender.send(Ok(b"ABCDE".to_vec())).await.unwrap();
     drop(sender);
 
     let mut reader = process.reader();
-    let mut output = Vec::new();
-    for _ in 0..4 {
-        let mut byte = [0u8; 1];
-        reader.read_exact(&mut byte).await.unwrap();
-        output.push(byte[0]);
-    }
-    assert_eq!(output, b"ABCD");
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"A");
+    let mut second = [0u8; 1];
+    reader.read_exact(&mut second).await.unwrap();
+    assert_eq!(&second, b"B");
+    let mut third = [0u8; 2];
+    reader.read_exact(&mut third).await.unwrap();
+    assert_eq!(&third, b"CD");
+    let mut fourth = [0u8; 1];
+    reader.read_exact(&mut fourth).await.unwrap();
+    assert_eq!(&fourth, b"E");
     let mut next = [0u8; 1];
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), reader.read(&mut next))
@@ -126,33 +131,40 @@ async fn live_readers_share_tail_before_next_chunk() {
 #[tokio::test]
 async fn replacement_drains_tail_before_native_error_and_eof() {
     for code in [5, 109] {
-        let (process, sender) = controlled_process().await;
-        sender.send(Ok(b"AB".to_vec())).await.unwrap();
-        sender
-            .send(Err(io::Error::from_raw_os_error(code)))
-            .await
-            .unwrap();
-        drop(sender);
-
-        let mut first = process.reader();
-        let mut byte = [0u8; 1];
-        first.read_exact(&mut byte).await.unwrap();
-        assert_eq!(&byte, b"A");
-        drop(first);
-        let mut replacement = process.reader();
-        replacement.read_exact(&mut byte).await.unwrap();
-        assert_eq!(&byte, b"B");
-        assert_eq!(
-            replacement
-                .read(&mut byte)
+        for replacement_reads_eof_first in [false, true] {
+            let (process, sender) = controlled_process().await;
+            sender.send(Ok(b"AB".to_vec())).await.unwrap();
+            sender
+                .send(Err(io::Error::from_raw_os_error(code)))
                 .await
-                .unwrap_err()
-                .raw_os_error(),
-            Some(code)
-        );
-        assert_eq!(replacement.read(&mut byte).await.unwrap(), 0);
-        let mut third = process.reader();
-        assert_eq!(third.read(&mut byte).await.unwrap(), 0);
+                .unwrap();
+            drop(sender);
+
+            let mut first = process.reader();
+            let mut byte = [0u8; 1];
+            first.read_exact(&mut byte).await.unwrap();
+            assert_eq!(&byte, b"A");
+            drop(first);
+            let mut replacement = process.reader();
+            replacement.read_exact(&mut byte).await.unwrap();
+            assert_eq!(&byte, b"B");
+            assert_eq!(
+                replacement
+                    .read(&mut byte)
+                    .await
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(code)
+            );
+            let mut third = process.reader();
+            if replacement_reads_eof_first {
+                assert_eq!(third.read(&mut byte).await.unwrap(), 0);
+                assert_eq!(replacement.read(&mut byte).await.unwrap(), 0);
+            } else {
+                assert_eq!(replacement.read(&mut byte).await.unwrap(), 0);
+                assert_eq!(third.read(&mut byte).await.unwrap(), 0);
+            }
+        }
     }
 }
 
