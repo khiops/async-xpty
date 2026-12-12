@@ -63,6 +63,8 @@ jobs:
       # Temporary inventory of executable source lines by platform.
       - run: cargo llvm-cov --all-targets --json --output-path coverage.json --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
       - run: cat coverage.json
+      - run: cargo llvm-cov report --text --output-path coverage.txt --ignore-filename-regex '(^|[\\/])tests([\\/]|\.rs$)'
+      - run: cat coverage.txt
 
   windows-cross-lint:
     name: clippy (windows target, from linux)
