@@ -14,8 +14,16 @@ terminal agent in [Lasterm](https://github.com/khiops/lasterm).
 
 ## Install
 
-The crate is distributed through GitHub. Pin a commit in `Cargo.toml` to make
-the dependency reproducible.
+If version 0.1.0 is listed on [crates.io](https://crates.io/crates/async-xpty),
+use the published crate:
+
+```toml
+[dependencies]
+async-xpty = "=0.1.0"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread"] }
+```
+
+Until then, or when using a specific Git revision, pin a commit:
 
 ```toml
 [dependencies]
