@@ -343,7 +343,8 @@ mod unix {
 #[cfg(windows)]
 mod windows {
     use std::fs::OpenOptions;
-    use std::io;
+    use std::io::{self, Write};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
@@ -454,7 +455,15 @@ mod windows {
                     }
                 },
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+                // PowerShell briefly opens the PID file without sharing read
+                // access while Set-Content replaces its contents.
+                Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {}
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("reading grandchild PID file {path:?}: {error}"),
+                    ));
+                }
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
@@ -464,6 +473,27 @@ mod windows {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn pid_reader_waits_for_temporary_sharing_violation() -> io::Result<()> {
+        let path = grandchild_pid_file();
+        let mut locked = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&path)?;
+        locked.write_all(b"1234")?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(locked);
+        });
+
+        let result = read_reported_pid(&path).await;
+        release.join().unwrap();
+        std::fs::remove_file(&path)?;
+        assert_eq!(result?, 1234);
+        Ok(())
     }
 
     fn open_fixture_process(pid: u32) -> io::Result<HANDLE> {
@@ -547,11 +577,6 @@ mod windows {
         }
 
         fn cleanup(&mut self) -> io::Result<()> {
-            let remove_result = match std::fs::remove_file(&self.pid_file) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            };
             if let (Some(_pid), Some(handle)) = (self.pid, self.process_handle) {
                 if process_is_alive(handle)? {
                     // SAFETY: `handle` is the retained handle for this fixture
@@ -569,7 +594,22 @@ mod windows {
                 self.process_handle = None;
                 self.pid = None;
             }
-            remove_result
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match std::fs::remove_file(&self.pid_file) {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(error) => {
+                        return Err(io::Error::new(
+                            error.kind(),
+                            format!("removing grandchild PID file {:?}: {error}", self.pid_file),
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -577,6 +617,23 @@ mod windows {
         fn drop(&mut self) {
             let _ = self.cleanup();
         }
+    }
+
+    #[test]
+    fn pid_cleanup_waits_for_temporary_sharing_violation() -> io::Result<()> {
+        let path = grandchild_pid_file();
+        let locked = OpenOptions::new().write(true).share_mode(0).open(&path)?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(locked);
+        });
+
+        let mut cleanup = GrandchildCleanup::new(path.clone());
+        let result = cleanup.cleanup();
+        release.join().unwrap();
+        result?;
+        assert!(!path.exists(), "PID file remained after cleanup");
+        Ok(())
     }
 
     #[tokio::test]
