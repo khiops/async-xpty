@@ -2,7 +2,7 @@
 
 This procedure publishes a selected version only after its exact commit has
 passed the mandatory Linux, macOS, and Windows source-coverage jobs. The first
-release is `0.1.0`. A package version cannot be overwritten on crates.io.
+release is `1.0.0`. A package version cannot be overwritten on crates.io.
 
 Python 3.11 or newer, Git, Cargo, GitHub CLI, and a crates.io account are
 required. The first crates.io publication is manual: trusted publishing can
@@ -23,7 +23,8 @@ arguments, files, shell history, and logs.
    SHAs, conclusions, scores, and `strict` decisions. Each OS must be at least
    90%. PR runs normally test a temporary merge SHA and do not qualify. If a
    candidate run was cancelled, rerun the entire original run at its SHA when
-   available; otherwise select and validate a new candidate. A later advance
+   available; otherwise dispatch CI on a branch whose head is that candidate,
+   or select and validate a new candidate. A later advance
    of `main` does not invalidate an already qualified run on this SHA.
    Save the verified result as `ci-evidence.json` in the private directory:
     `repository: "khiops/async-xpty"`, `workflow: "CI"`,
@@ -98,7 +99,7 @@ arguments, files, shell history, and logs.
     `archive_sha256`, `manifest_sha256`, `lock_sha256`, and `vcs_sha`.
     The consumer records `exit_code: 0`, the same `manifest_sha256`, and
     `dependency: 'async-xpty = "=<version>"'` (for example,
-    `async-xpty = "=0.1.0"`). Retain the complete redacted Cargo
+    `async-xpty = "=1.0.0"`). Retain the complete redacted Cargo
     and consumer command output alongside these records and inspect it;
     the structured fields do not replace that inspection. Screen output for
     credentials before storing it. Write immutable `preflight.json` in the
@@ -106,7 +107,7 @@ arguments, files, shell history, and logs.
    `candidate_sha`, `crate`, `version`, `registry`, `lock_sha256`, and
    `manifest_sha256` (the hash of `package-files.json`), plus `tag`, `account`,
     `ci_sha256` and `dry_runs_sha256`. Start the proposed
-    `release-notes.md` from `RELEASE_NOTES_0.1.0.md` and keep the approved
+    `release-notes.md` from `RELEASE_NOTES_1.0.0.md` and keep the approved
     copy in the private directory. The runner checks the structure and
     cross-file identities; the maintainer verifies the saved results came
     from the named commands and fresh output roots. Review all records.
@@ -128,7 +129,7 @@ Run `python tools/publish_once.py --check-only --checkout <clean checkout>
 --authority <private directory>` without a token to validate the same dossier
 and checkout rules the upload uses, without creating an admission sentinel.
 Create an annotated signed `v<version>` tag with the approved candidate SHA
-as an explicit target, for example `git tag -s v0.1.0 -m "async-xpty 0.1.0"
+as an explicit target, for example `git tag -s v1.0.0 -m "async-xpty 1.0.0"
 <approved SHA>`. Verify its signature with `git tag -v v<version>` against
  the approved maintainer key. Require
  `git rev-parse --verify "refs/tags/v<version>^{commit}"` to equal

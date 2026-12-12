@@ -14,12 +14,12 @@ terminal agent in [Lasterm](https://github.com/khiops/lasterm).
 
 ## Install
 
-If version 0.1.0 is listed on [crates.io](https://crates.io/crates/async-xpty),
+If version 1.0.0 is listed on [crates.io](https://crates.io/crates/async-xpty),
 use the published crate:
 
 ```toml
 [dependencies]
-async-xpty = "=0.1.0"
+async-xpty = "=1.0.0"
 tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread"] }
 ```
 
