@@ -134,6 +134,31 @@ async fn test_env_and_cwd() {
     assert!(output.contains("/tmp"), "expected '/tmp' in {:?}", output);
 }
 
+#[tokio::test]
+async fn test_builder_argument_environment_and_initial_size() {
+    let command = "printf 'A=%s|%s|%s;E=%s|%s|%s;S=' \"$1\" \"$2\" \"$3\" \"$XPTY_BUILDER_ONE\" \"$XPTY_BUILDER_TWO\" \"$XPTY_BUILDER_THREE\"; stty size";
+    let mut pty = CommandBuilder::new("/bin/sh")
+        .arg("-c")
+        .args([command, "_", "first", "second", "third"])
+        .env("XPTY_BUILDER_ONE", "one")
+        .envs([("XPTY_BUILDER_TWO", "two"), ("XPTY_BUILDER_THREE", "three")])
+        .size(103, 37)
+        .spawn()
+        .await
+        .expect("spawn builder fixture");
+    let mut output = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        pty.reader().read_to_end(&mut output),
+    )
+    .await
+    .expect("builder fixture output timed out")
+    .expect("builder fixture output failed");
+    let status = pty.wait().await.expect("builder fixture wait failed");
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(output, b"A=first|second|third;E=one|two|three;S=37 103\r\n");
+}
+
 /// SC-08: Spawning a non-existent program returns an error.
 #[tokio::test]
 async fn test_spawn_nonexistent() {

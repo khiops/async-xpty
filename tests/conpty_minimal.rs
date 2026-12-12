@@ -98,6 +98,142 @@ async fn conpty_writer_reaches_shell() {
 }
 
 #[cfg(windows)]
+#[tokio::test]
+async fn builder_applies_arguments_environment_and_initial_size() {
+    use async_xpty::CommandBuilder;
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration};
+
+    let mut process = CommandBuilder::new("cmd.exe")
+        .arg("/d")
+        .args([
+            "/q",
+            "/c",
+            "echo XPTY_BUILDER_first_%XPTY_BUILDER_ONE%_%XPTY_BUILDER_TWO%_%XPTY_BUILDER_THREE%&mode con",
+        ])
+        .env("XPTY_BUILDER_ONE", "one")
+        .envs([
+            ("XPTY_BUILDER_TWO", "two"),
+            ("XPTY_BUILDER_THREE", "three"),
+        ])
+        .size(103, 37)
+        .spawn()
+        .await
+        .expect("spawn builder fixture");
+    let mut output = Vec::new();
+    let result = timeout(Duration::from_secs(8), async {
+        let mut reader = process.reader();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => return Ok::<(), std::io::Error>(()),
+                Ok(count) => output.extend_from_slice(&chunk[..count]),
+                Err(error) if error.raw_os_error() == Some(109) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        process.kill_tree().ok();
+    }
+    result
+        .expect("builder fixture output timed out")
+        .expect("builder fixture output failed");
+    let status = timeout(Duration::from_secs(5), process.wait())
+        .await
+        .expect("builder fixture did not exit")
+        .expect("builder fixture wait failed");
+    assert_eq!(status.code(), Some(0));
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains("XPTY_BUILDER_first_one_two_three"), "{text}");
+    let dimensions: Vec<u16> = text
+        .lines()
+        .filter_map(|line| line.split_once(':')?.1.trim().parse().ok())
+        .collect();
+    assert!(dimensions.starts_with(&[37, 103]), "{text}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn resize_changes_child_console_columns_and_rows() {
+    use async_xpty::{CommandBuilder, PtyReader, PtySize};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{timeout, Duration};
+
+    async fn reported_dimensions(reader: &mut PtyReader, marker: &[u8]) -> Vec<u16> {
+        let mut output = Vec::new();
+        timeout(Duration::from_secs(8), async {
+            let mut chunk = [0u8; 1024];
+            loop {
+                let count = reader.read(&mut chunk).await.expect("read mode output");
+                assert!(count > 0, "mode output ended before marker");
+                output.extend_from_slice(&chunk[..count]);
+                if output
+                    .windows(marker.len())
+                    .filter(|part| *part == marker)
+                    .count()
+                    >= 2
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("mode output timed out");
+        let text = String::from_utf8_lossy(&output);
+        text.lines()
+            .filter_map(|line| {
+                let digits: String = line
+                    .split_once(':')?
+                    .1
+                    .trim_start()
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse().ok()
+            })
+            .collect()
+    }
+
+    let mut process = CommandBuilder::new("cmd.exe")
+        .args(["/d", "/q", "/k"])
+        .size(80, 24)
+        .spawn()
+        .await
+        .expect("spawn test shell");
+    let mut reader = process.reader();
+    let mut writer = process.writer();
+    writer
+        .write_all(b"echo XPTY_MODE_BEGIN_1&mode con&echo XPTY_MODE_END_1\r\n")
+        .await
+        .expect("request initial dimensions");
+    let initial = reported_dimensions(&mut reader, b"XPTY_MODE_END_1").await;
+    process
+        .resize(PtySize {
+            cols: 103,
+            rows: 37,
+        })
+        .await
+        .expect("resize test PTY");
+    writer
+        .write_all(b"echo XPTY_MODE_BEGIN_2&mode con&echo XPTY_MODE_END_2\r\n")
+        .await
+        .expect("request resized dimensions");
+    let resized = reported_dimensions(&mut reader, b"XPTY_MODE_END_2").await;
+    process.kill_tree().expect("stop test shell");
+    timeout(Duration::from_secs(5), process.wait())
+        .await
+        .expect("test shell did not exit")
+        .expect("test shell wait failed");
+    assert!(initial.starts_with(&[24, 80]), "initial: {initial:?}");
+    assert!(
+        resized.windows(2).any(|pair| pair == [37, 103]),
+        "resized: {resized:?}"
+    );
+}
+
+#[cfg(windows)]
 async fn exit_before_first_wait(cancel_first: bool) {
     use async_xpty::CommandBuilder;
     use std::io;
