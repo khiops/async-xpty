@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Cross-platform async PTY for tokio"
 repository = "https://github.com/khiops/async-xpty"
 readme = "README.md"
+exclude = ["/tools", "/RELEASING.md", "/RELEASE_NOTES_0.1.0.md"]
 keywords = ["pty", "terminal", "async", "tokio", "cross-platform"]
 categories = ["asynchronous", "os"]
 
