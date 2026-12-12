@@ -199,6 +199,30 @@ class PublishOnceTests(unittest.TestCase):
         self.assertIn("Upload not started", result.stderr)
         self.assertFalse((self.authority / "admission.json").exists())
 
+    def test_cli_success_reserves_before_launching_cargo(self) -> None:
+        (self.authority / "approval.json").write_text(json.dumps(self.approval), encoding="utf-8")
+        child = mock.Mock()
+        child.wait.return_value = 0
+        with mock.patch.object(
+            sys,
+            "argv",
+            [
+                str(Path(publisher.__file__)),
+                "--checkout",
+                str(self.checkout),
+                "--authority",
+                str(self.authority),
+            ],
+        ), mock.patch.object(publisher.subprocess, "Popen", return_value=child) as launched:
+            self.assertEqual(publisher.main(), 0)
+        self.assertEqual(launched.call_count, 1)
+        self.assertEqual(launched.call_args.kwargs["cwd"], self.checkout.resolve())
+        self.assertEqual(
+            [event["event"] for event in publisher._read_events(self.authority / "attempts.jsonl")],
+            ["reserved", "launching", "finished"],
+        )
+        self.assertTrue((self.authority / "admission.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
