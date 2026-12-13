@@ -336,6 +336,12 @@ mod unix {
             .kill_tree()
             .expect_err("kill_tree after wait must fail");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let error = process.kill().expect_err("kill after wait must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+        let error = process.wait().await.expect_err("repeat wait must fail");
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
         Ok(())
     }
 }
@@ -349,7 +355,7 @@ mod windows {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use async_xpty::{CommandBuilder, PtyProcess};
+    use async_xpty::{CommandBuilder, KillTreeScope, PtyProcess};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
@@ -712,6 +718,61 @@ mod windows {
 
             cleanup.process().kill_tree()?;
             cleanup.process_mut().wait().await?;
+            wait_until_gone(grandchild_pid, grandchild_cleanup.process_handle()).await?;
+            cleanup.disarm();
+            Ok(())
+        }
+        .await;
+        let cleanup_result = combine_cleanup(
+            cleanup.cleanup(),
+            grandchild_cleanup.cleanup(),
+            "grandchild cleanup",
+        );
+        combine_cleanup(result, cleanup_result, "process cleanup")
+    }
+
+    #[tokio::test]
+    async fn direct_kill_leaves_contained_grandchild_until_tree_cleanup() -> io::Result<()> {
+        let pid_file = grandchild_pid_file();
+        let test_exe = std::env::current_exe()?;
+        let process = CommandBuilder::new("cmd.exe")
+            .arg("/D")
+            .arg("/Q")
+            .arg("/K")
+            .env(GRANDCHILD_PID_FILE_ENV, pid_file.to_string_lossy())
+            .env(GRANDCHILD_TEST_EXE_ENV, test_exe.to_string_lossy())
+            .spawn()
+            .await?;
+        let mut cleanup = ProcessCleanup::new(process);
+        let mut grandchild_cleanup = GrandchildCleanup::new(pid_file);
+        let result = async {
+            if cleanup.process().kill_tree_scope() != KillTreeScope::WholeTree {
+                return Err(io::Error::other("fixture needs Windows job containment"));
+            }
+            let mut writer = cleanup.process().writer();
+            writer
+                .write_all(
+                    b"start \"\" \"%ASYNC_XPTY_GRANDCHILD_TEST_EXE%\" --exact windows::grandchild_fixture --nocapture\r\n",
+                )
+                .await?;
+            writer.flush().await?;
+            drop(writer);
+            let grandchild_pid = reported_pid_or_pty_error(
+                cleanup.process(),
+                &grandchild_cleanup.pid_file,
+            )
+            .await?;
+            grandchild_cleanup.arm(grandchild_pid)?;
+            if !grandchild_cleanup.is_alive()? {
+                return Err(io::Error::other("grandchild ended before direct kill"));
+            }
+
+            cleanup.process().kill()?;
+            cleanup.process_mut().wait().await?;
+            if !grandchild_cleanup.is_alive()? {
+                return Err(io::Error::other("direct kill also ended the grandchild"));
+            }
+            cleanup.process().kill_tree()?;
             wait_until_gone(grandchild_pid, grandchild_cleanup.process_handle()).await?;
             cleanup.disarm();
             Ok(())
