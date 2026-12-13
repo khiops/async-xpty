@@ -247,6 +247,35 @@ async fn abandoned_pending_reader_does_not_hold_output_state() {
 }
 
 #[tokio::test]
+async fn contended_reader_repoll_discards_the_earlier_task_waker() {
+    let (process, sender) = controlled_process().await;
+    let mut reader = process.reader();
+    let earlier = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let current = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let mut byte = [0u8; 1];
+    assert!(Pin::new(&mut reader)
+        .poll_read(
+            &mut Context::from_waker(&Waker::from(Arc::clone(&earlier))),
+            &mut ReadBuf::new(&mut byte),
+        )
+        .is_pending());
+
+    let guard = process.0.output_rx.try_lock().unwrap();
+    assert!(Pin::new(&mut reader)
+        .poll_read(
+            &mut Context::from_waker(&Waker::from(Arc::clone(&current))),
+            &mut ReadBuf::new(&mut byte),
+        )
+        .is_pending());
+    drop(guard);
+    assert_eq!(current.0.load(Ordering::SeqCst), 1);
+    sender.try_send(Ok(vec![b'Z'])).unwrap();
+    assert_eq!(earlier.0.load(Ordering::SeqCst), 0);
+    reader.read_exact(&mut byte).await.unwrap();
+    assert_eq!(byte, *b"Z");
+}
+
+#[tokio::test]
 async fn closed_exit_channel_returns_error() {
     let (sender, mut receiver) = watch::channel(None::<SharedExit>);
     drop(sender);

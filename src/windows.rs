@@ -439,6 +439,7 @@ impl tokio::io::AsyncRead for WinPtyReader {
         let mut state = match self.state.try_lock() {
             Ok(state) => state,
             Err(_) => {
+                self.waiters.clear(self.id);
                 cx.waker().wake_by_ref();
                 return std::task::Poll::Pending;
             }
