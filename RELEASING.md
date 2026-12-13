@@ -1,14 +1,18 @@
 # Releasing async-xpty
 
-This procedure publishes a selected version after its exact commit passes CI
-on Linux, macOS, and Windows. The first release, `1.0.0`, can use the
-informational coverage jobs. Subsequent releases require strict 90% coverage
-on each OS. A package version cannot be overwritten on crates.io.
+The manual walkthrough below records the completed first publication,
+`1.0.0`, which used informational coverage. Subsequent releases require the
+reviewed Trusted Publishing upload workflow, explicit approval of the release
+candidate, and strict coverage of at least 90% on each OS at its exact commit.
+Until that workflow and the strict gate in #17 are available, stop before
+creating or pushing a release tag, obtaining an upload credential, or
+uploading a later version. A package version cannot be overwritten on
+crates.io.
 
 Python 3.11 or newer, Git, Cargo, GitHub CLI, and a crates.io account are
-required. The first crates.io publication is manual: trusted publishing can
-be configured only after the crate exists. Keep the token out of command
-arguments, files, shell history, and logs.
+required for the manual walkthrough. crates.io Trusted Publishing can be
+configured once the crate exists. Keep tokens out of command arguments,
+files, shell history, and logs.
 
 ## 1. Select and verify the candidate
 
@@ -128,7 +132,7 @@ arguments, files, shell history, and logs.
     from the named commands and fresh output roots. Review all records.
     A changed receipt needs fresh approval.
 
-## 3. Approve and upload once
+## 3. Manual approval and upload used for 1.0.0
 
 The maintainer must approve the exact candidate SHA, tag, crate, version,
 registry, crates.io account, `Cargo.lock` hash, `package-files.json` hash,
@@ -155,13 +159,9 @@ Run `python tools/publish_once.py --check-only --checkout <clean checkout>
 and checkout rules the upload uses, without creating an admission sentinel.
 
 Confirm the approved personal crates.io account and its verified email
-before pushing the tag. For 1.0.0, use a short-lived token permitted to
-create a crate. For a later manual release, use a short-lived token
-permitted to publish another version of the already owned crate. Check the
-issuer, expiration, and effective scope for this crate and operation. If the
-crate requires Trusted Publishing, use the separately configured workflow
-instead of the manual upload below. If that workflow is unavailable, stop
-before pushing the tag.
+before pushing the tag. The first release used a short-lived token permitted
+to create the crate. Check the issuer, expiration, and effective scope for
+this crate and operation.
 
 Create an annotated signed `v<version>` tag with the approved candidate SHA
 as an explicit target, for example `git tag -s v1.0.0 -m "async-xpty 1.0.0"
@@ -179,12 +179,11 @@ and before creating or reconciling the GitHub release. An unavailable
 or divergent read stops the upload; never replace a divergent tag. A later
 preflight failure stops the upload while leaving a valid pushed tag in place.
 
-For the manual upload, keep the same isolated `CARGO_HOME` and source
-configuration used for the dry-runs. Complete the remote tag readback and
-check name absence for the first release, or ownership and target-version
-absence for a later release. Just before invoking the runner, verify the
-issuer, effective scope, and remaining validity of the token again. Allow
-enough time for Cargo's preflight and registry request. If the token expired
+For the first release's manual upload, keep the same isolated `CARGO_HOME`
+and source configuration used for the dry-runs. Complete the remote tag
+readback and check crate name absence. Just before invoking the runner,
+verify the issuer, effective scope, and remaining validity of the token
+again. Allow enough time for Cargo's preflight and registry request. If the token expired
 or has too little time left before any upload attempt, create an eligible
 replacement from the same approved account and repeat the tag, registry, and
 final token checks in that order. Supply the token only as
@@ -248,15 +247,52 @@ stops for review. Read back the release body as a Unicode string through
 `gh release view v<version> --repo github.com/khiops/async-xpty --json body,tagName,isDraft,url`.
 Rehash the local notes file again and compare its Unicode text exactly with
 the remote body; a difference stops
-for review. Read back the tag and URL too. Only then close
-issue #25 and read back its closed state.
+for review. Read back the tag and URL too. For the completed first release,
+this verification preceded closing issue #25.
 
 For a later version, confirm immediately before upload that the approved
 crates.io account remains an owner of the existing crate, can publish a new
-version under the crate's token or Trusted Publishing settings, and that the
+version through the crate's Trusted Publishing settings, and that the
 **target version** is absent, including from yanked versions. A missing or
 uncertain ownership or version response stops the upload. Update the README's
-exact registry version and verify
-the consumer copies that version from the packaged README. Keep the exact-SHA CI, package, approval, and registry
-checks. A trusted-publishing workflow is a separate change after its
-identity and permissions are configured.
+exact registry version and verify the consumer copies that version from the
+packaged README. Keep the exact-SHA CI, package, approval, and registry
+checks.
+
+## 5. One-time Trusted Publishing authentication proof
+
+`release.yml` verifies authentication. The pinned action exchanges a GitHub
+OIDC credential for a temporary, publication-capable crates.io token and
+revokes it in the post step. The workflow has no upload step or separate
+token consumer.
+
+1. Before merging the reviewed workflow, configure the GitHub environment
+   `crates-io`. Allow only the literal `main` branch, with zero tag rules.
+   Require review by `oorabona`, allow self-review for this check, and
+   disable administrative bypass. Read back the environment and complete
+   policy list. Keep the environment after the check.
+2. Before creating a publisher, verify the merged workflow and environment
+   again. Confirm the direct crates.io owner has a verified email and the
+   linked GitHub login `oorabona`. Read the full publisher list and confirm
+   the complete version list contains only `1.0.0`. Stop if an existing
+   publisher could match the requested identity.
+3. Create one temporary GitHub publisher for `khiops/async-xpty`,
+   `release.yml`, and `crates-io`. Confirm that its ID and fields form the
+   only change to the publisher list. Dispatch the workflow on `main` once.
+   Keep the run ID returned by GitHub. Before approving attempt 1, check
+   that the returned run is waiting for the correct environment, the event
+   and branch are correct, its workflow blob matches the reviewed file, and
+   the protections and exact publisher still match. If dispatch returns no
+   run ID, do not approve a run found in a list.
+4. Require the exact attempt to finish successfully and log the crates.io
+   destination, the OIDC and registry exchanges, and successful token
+   revocation. Keep credentials and raw error responses out of the proof.
+   Stop on uncertainty. Reconcile from readback before making any further
+   change, and do not repeat a create, dispatch, or approval.
+5. After confirming the owner, remove only the temporary publisher whose ID
+   and fields can be attributed to this check. Read the full publisher list
+   again and verify it matches the baseline. An unchanged list after an
+   uncertain create, without an attributed row, leaves creation uncertain.
+   Record any uncertainty about token revocation or publisher removal
+   separately. Verify again that the complete version list contains only
+   `1.0.0`. Recreate the binding only for the reviewed uploader after #17.
