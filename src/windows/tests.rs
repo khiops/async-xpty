@@ -228,6 +228,23 @@ async fn abandoned_pending_reader_does_not_hold_output_state() {
 }
 
 #[tokio::test]
+async fn missing_executable_reports_native_error() {
+    let executable = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("async-xpty-missing-{}.exe", std::process::id()));
+    assert!(!executable.exists());
+    let error = crate::CommandBuilder::new(executable.to_string_lossy())
+        .spawn()
+        .await
+        .err()
+        .expect("an absent executable must fail to start");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32)
+    );
+}
+
+#[tokio::test]
 async fn closed_exit_channel_returns_error() {
     let (sender, mut receiver) = watch::channel(None::<SharedExit>);
     drop(sender);
