@@ -21,8 +21,11 @@
 //! `\x1b[1;1R` response on the input pipe. Standard ConPTY creation does not
 //! request cursor inheritance.
 
+use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Wake, Waker};
 
 use tokio::sync::watch;
 use tokio::task;
@@ -246,6 +249,7 @@ pub struct WinPtyProcess {
     process_id: u32,
     /// Shared output state so `reader()` can be called multiple times.
     output_rx: Arc<tokio::sync::Mutex<OutputState>>,
+    read_waiters: Arc<ReadWaiters>,
     /// Cloneable sender for the stdin channel.
     input_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 }
@@ -260,6 +264,11 @@ impl WinPtyProcess {
     pub fn reader(&self) -> WinPtyReader {
         WinPtyReader {
             state: Arc::clone(&self.output_rx),
+            waiters: Arc::clone(&self.read_waiters),
+            id: self
+                .read_waiters
+                .next_reader
+                .fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -359,6 +368,56 @@ impl WinPtyProcess {
 /// chunk already received by another handle.
 pub struct WinPtyReader {
     state: Arc<tokio::sync::Mutex<OutputState>>,
+    waiters: Arc<ReadWaiters>,
+    id: u64,
+}
+
+/// Tokio's receiver has one wake slot. All readers register this same waker
+/// with the receiver, then wait using their own entry in the shared registry.
+#[derive(Default)]
+struct ReadWaiters {
+    next_reader: AtomicU64,
+    pending: Mutex<HashMap<u64, Waker>>,
+}
+
+impl ReadWaiters {
+    fn register(&self, id: u64, waker: &Waker) {
+        let waker = waker.clone();
+        let old = self
+            .pending
+            .lock()
+            .expect("read waiter registry")
+            .insert(id, waker);
+        drop(old);
+    }
+
+    fn clear(&self, id: u64) {
+        let old = self
+            .pending
+            .lock()
+            .expect("read waiter registry")
+            .remove(&id);
+        drop(old);
+    }
+}
+
+impl Wake for ReadWaiters {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let pending = std::mem::take(&mut *self.pending.lock().expect("read waiter registry"));
+        for waker in pending.into_values() {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for WinPtyReader {
+    fn drop(&mut self) {
+        self.waiters.clear(self.id);
+    }
 }
 
 struct OutputState {
@@ -394,11 +453,19 @@ impl tokio::io::AsyncRead for WinPtyReader {
                 state.leftover.clear();
                 state.leftover_offset = 0;
             }
+            drop(state);
+            self.waiters.clear(self.id);
             return std::task::Poll::Ready(Ok(()));
         }
 
-        // Poll the channel for the next chunk.
-        match state.rx.poll_recv(cx) {
+        // Register before polling to catch concurrent sends. Release the
+        // registry lock before calling Tokio, which may wake reentrantly.
+        self.waiters.register(self.id, cx.waker());
+        let channel_waker = Waker::from(Arc::clone(&self.waiters));
+        let result = match state
+            .rx
+            .poll_recv(&mut std::task::Context::from_waker(&channel_waker))
+        {
             std::task::Poll::Pending => std::task::Poll::Pending,
             std::task::Poll::Ready(None) => {
                 // Channel closed — EOF.
@@ -415,7 +482,12 @@ impl tokio::io::AsyncRead for WinPtyReader {
                 }
                 std::task::Poll::Ready(Ok(()))
             }
+        };
+        drop(state);
+        if result.is_ready() {
+            self.waiters.clear(self.id);
         }
+        result
     }
 }
 
@@ -902,6 +974,7 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
             leftover: Vec::new(),
             leftover_offset: 0,
         })),
+        read_waiters: Arc::new(ReadWaiters::default()),
         input_tx,
     })
 }

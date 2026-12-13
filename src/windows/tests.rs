@@ -202,8 +202,11 @@ async fn abandoned_pending_reader_does_not_hold_output_state() {
     let (process, sender) = controlled_process().await;
     let mut first = process.reader();
     let mut second = process.reader();
+    let mut abandoned = process.reader();
+    let superseded_wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
     let first_wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
     let second_wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let abandoned_wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
     let first_waker = Waker::from(Arc::clone(&first_wakes));
     let second_waker = Waker::from(Arc::clone(&second_wakes));
     let mut first_context = Context::from_waker(&first_waker);
@@ -211,14 +214,30 @@ async fn abandoned_pending_reader_does_not_hold_output_state() {
     let mut first_byte = [0u8; 1];
     let mut second_byte = [0u8; 1];
     assert!(Pin::new(&mut first)
+        .poll_read(
+            &mut Context::from_waker(&Waker::from(Arc::clone(&superseded_wakes))),
+            &mut ReadBuf::new(&mut first_byte),
+        )
+        .is_pending());
+    assert!(Pin::new(&mut first)
         .poll_read(&mut first_context, &mut ReadBuf::new(&mut first_byte))
         .is_pending());
     assert!(Pin::new(&mut second)
         .poll_read(&mut second_context, &mut ReadBuf::new(&mut second_byte))
         .is_pending());
-    let wakes_before_send = second_wakes.0.load(Ordering::SeqCst);
+    assert!(Pin::new(&mut abandoned)
+        .poll_read(
+            &mut Context::from_waker(&Waker::from(Arc::clone(&abandoned_wakes))),
+            &mut ReadBuf::new(&mut [0u8; 1]),
+        )
+        .is_pending());
+    drop(abandoned);
+    assert_eq!(Arc::strong_count(&abandoned_wakes), 1);
     sender.send(Ok(b"Z".to_vec())).await.unwrap();
-    assert!(second_wakes.0.load(Ordering::SeqCst) > wakes_before_send);
+    assert_eq!(superseded_wakes.0.load(Ordering::SeqCst), 0);
+    assert_eq!(first_wakes.0.load(Ordering::SeqCst), 1);
+    assert_eq!(second_wakes.0.load(Ordering::SeqCst), 1);
+    assert_eq!(abandoned_wakes.0.load(Ordering::SeqCst), 0);
     let mut read_buf = ReadBuf::new(&mut second_byte);
     assert!(matches!(
         Pin::new(&mut second).poll_read(&mut second_context, &mut read_buf),

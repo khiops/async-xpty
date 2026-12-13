@@ -99,6 +99,110 @@ async fn conpty_writer_reaches_shell() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn dropping_a_pending_reader_still_wakes_the_other_reader() {
+    use async_xpty::CommandBuilder;
+    use std::{
+        io,
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+    };
+    use tokio::{
+        io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
+        sync::Notify,
+        time::{timeout, Duration},
+    };
+
+    #[derive(Default)]
+    struct ReadWake(Notify);
+
+    impl Wake for ReadWake {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let mut process = CommandBuilder::new("cmd.exe")
+        .args(["/d", "/q", "/k"])
+        .spawn()
+        .await
+        .expect("spawn test shell");
+    let result: io::Result<bool> = async {
+        let mut first = process.reader();
+        let mut second = process.reader();
+        let mut writer = process.writer();
+        let mut bytes = [0; 1024];
+        writer.write_all(b"echo XPTY_READERS_READY\r\n").await?;
+        let mut output = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            let marker = b"XPTY_READERS_READY\r\n";
+            while !output.windows(marker.len()).any(|window| window == marker) {
+                let count = first.read(&mut bytes).await?;
+                if count == 0 {
+                    return Err(io::Error::other("shell exited during setup"));
+                }
+                output.extend_from_slice(&bytes[..count]);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)??;
+
+        let first_wake = Arc::new(ReadWake::default());
+        let first_waker = Waker::from(Arc::clone(&first_wake));
+        let last_waker = Waker::from(Arc::new(ReadWake::default()));
+        // Drain any trailing shell prompt, then register both readers with
+        // distinct wakers before allowing the shell to produce more output.
+        for (reader, waker) in [(&mut first, &first_waker), (&mut second, &last_waker)] {
+            loop {
+                let mut buf = ReadBuf::new(&mut bytes);
+                match Pin::new(&mut *reader).poll_read(&mut Context::from_waker(waker), &mut buf) {
+                    Poll::Pending => break,
+                    Poll::Ready(Ok(())) if !buf.filled().is_empty() => {}
+                    Poll::Ready(Ok(())) => {
+                        return Err(io::Error::other(
+                            "shell exited before both reads were pending",
+                        ))
+                    }
+                    Poll::Ready(Err(error)) => return Err(error),
+                }
+            }
+        }
+        drop(second);
+
+        writer.write_all(b"set /a 6*7\r\n").await?;
+        let woke = timeout(Duration::from_secs(2), first_wake.0.notified())
+            .await
+            .is_ok();
+        output.clear();
+        timeout(Duration::from_secs(5), async {
+            while !output.windows(4).any(|window| window == b"42\r\n") {
+                let count = first.read(&mut bytes).await?;
+                if count == 0 {
+                    return Err(io::Error::other("shell exited before producing the result"));
+                }
+                output.extend_from_slice(&bytes[..count]);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(woke)
+    }
+    .await;
+    process.kill_tree().expect("stop test shell");
+    timeout(Duration::from_secs(5), process.wait())
+        .await
+        .expect("test shell exit")
+        .expect("wait for test shell");
+    assert!(
+        result.expect("shell produced output"),
+        "the reader still pending was never woken"
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn replacing_reader_preserves_unread_output() {
     use async_xpty::CommandBuilder;
     use std::io;
