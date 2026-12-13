@@ -287,18 +287,20 @@ separate token consumer.
 3. On the crates.io settings page for the crate `async-xpty`, create one
    temporary GitHub publisher for `khiops/async-xpty`, `release.yml`, and
    `crates-io`. Read the full publisher list again and confirm that the
-   only change is a row with a new ID and those exact fields. If the
+   only change is a row with a new ID and those exact fields. Record that
+   provider, ID and tuple privately. If the
    response is uncertain or the readback is incomplete or differs, go
    straight to cleanup without dispatching. Otherwise record the
    expected SHA of `main` and dispatch the workflow on that branch once.
-   Keep the run ID returned by GitHub. Approve only attempt 1 of that run
-   with event `workflow_dispatch` on `refs/heads/main`, the recorded SHA,
+   Keep the run ID returned by GitHub. For attempt 1 of that run, require
+   event `workflow_dispatch` on `refs/heads/main`, the recorded SHA,
    the reviewed workflow blob, and a pending `crates-io` deployment naming
    `oorabona` as reviewer.
    Re-read the environment protections, complete branch and tag policy
-   list, and exact publisher, then record who approves that deployment.
-   If dispatch returns no run ID, do not approve a run
-   found in a list. Reconcile an uncertain approval by reading the known
+   list, and the same recorded publisher ID and tuple. Approve the
+   deployment only after those checks pass, and record the actor. If
+   dispatch returns no run ID, or any of the checks fail, skip approval
+   and go to step 5. Reconcile an uncertain approval by reading the known
    run, without repeating the approval.
 4. Require the exact attempt to finish successfully. The action must log
    the crates.io destination and `Retrieved JWT token successfully`,
@@ -308,16 +310,20 @@ separate token consumer.
    Stop on uncertainty. Reconcile from readback before making any further
    change. Do not repeat a create, dispatch, or approval, or rerun the
    workflow or any of its jobs.
-5. Before removing the temporary publisher for `async-xpty`, confirm the
+5. Always complete this step after attempting to create the publisher,
+   even if the check stopped before dispatch or approval. Before removing
+   the temporary publisher for `async-xpty`, confirm the
    authenticated owner, provider, ID and fields again. Remove only the
    attributable row. If deletion responds ambiguously, read again without
    repeating it. Confirm that the complete fresh publisher list matches
    the recorded baseline. An unchanged list after uncertain creation with
-   no attributed row leaves the publisher potentially active. If the
-   baseline is unverified or differs, tell the maintainer which publisher
-   might remain, with its known fields, and preserve the environment and
-   all other rows. Stop for a maintainer decision if the row or publisher
-   baseline remains unverified. Independently check the full `async-xpty` version list,
-   including yanked versions, for `1.0.0` only. Record unavailable version
-   evidence separately from publisher removal and token revocation.
-   Recreate the binding only for the reviewed uploader after #17.
+   no attributed row leaves the publisher potentially active. Report
+   any potentially active or known remaining publisher, with its provider,
+   ID and fields when available. Preserve the environment and all other
+   rows. Regardless of the removal outcome, check the full `async-xpty`
+   version list, including yanked versions, for `1.0.0` only. Record the
+   version readback, publisher removal and token revocation as separate
+   outcomes. If issuance was possible and revocation unverified, record the
+   token state as unknown. Report any remaining uncertainty before deferring
+   to the maintainer. Recreate the binding only for the reviewed uploader
+   after #17.
