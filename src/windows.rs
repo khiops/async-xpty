@@ -558,11 +558,24 @@ fn create_process_with_attributes(
             &mut attr_list_size,
         )
     };
-    let mut attr_list_buf: Vec<u8> = vec![0; attr_list_size];
+    // Match the alignment guaranteed by HeapAlloc on 64-bit Windows.
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct AttributeStorage([u8; 16]);
+    let storage_len = attr_list_size.div_ceil(std::mem::size_of::<AttributeStorage>());
+    let mut attr_list_buf = vec![AttributeStorage([0; 16]); storage_len];
+    debug_assert!(
+        std::mem::align_of_val(attr_list_buf.as_slice()) >= 16,
+        "Win32 attribute-list storage must have 16-byte alignment"
+    );
+    debug_assert!(
+        std::mem::size_of_val(attr_list_buf.as_slice()) >= attr_list_size,
+        "Win32 attribute-list storage is smaller than the queried size"
+    );
     let attr_list = attr_list_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
     // SAFETY: the buffer size comes from the documented sizing call. Its
-    // alignment relies on the global allocator despite Vec<u8>'s alignment-1
-    // request; that assumption is tracked in issue #2.
+    // backing allocation is 16-byte aligned, large enough for that size,
+    // and remains live through deletion of the attribute list.
     let ok = unsafe {
         InitializeProcThreadAttributeList(attr_list, attribute_count, 0, &mut attr_list_size)
     };
@@ -571,6 +584,11 @@ fn create_process_with_attributes(
             "InitializeProcThreadAttributeList",
         ));
     }
+    let delete_attributes = |storage: &mut [AttributeStorage]| {
+        // SAFETY: all callers borrow the original, successfully initialized
+        // storage after Win32 has finished using the list.
+        unsafe { DeleteProcThreadAttributeList(storage.as_mut_ptr().cast()) };
+    };
 
     // Pass the HPCON value as a pointer (not a pointer to its storage), as
     // required by PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE.
@@ -589,8 +607,7 @@ fn create_process_with_attributes(
     };
     if pseudoconsole_ok == 0 {
         let error = LaunchFailure::last_os_error("UpdateProcThreadAttribute(pseudoconsole)");
-        // SAFETY: `attr_list` was initialized successfully above.
-        unsafe { DeleteProcThreadAttributeList(attr_list) };
+        delete_attributes(&mut attr_list_buf);
         return Err(error);
     }
 
@@ -614,8 +631,7 @@ fn create_process_with_attributes(
         };
         if job_ok == 0 {
             let error = LaunchFailure::last_os_error("UpdateProcThreadAttribute(job_list)");
-            // SAFETY: `attr_list` was initialized successfully above.
-            unsafe { DeleteProcThreadAttributeList(attr_list) };
+            delete_attributes(&mut attr_list_buf);
             return Err(error);
         }
     }
@@ -655,9 +671,7 @@ fn create_process_with_attributes(
     } else {
         Ok(pi)
     };
-    // SAFETY: `attr_list` was initialized successfully and CreateProcessW has
-    // returned, so it is no longer used.
-    unsafe { DeleteProcThreadAttributeList(attr_list) };
+    delete_attributes(&mut attr_list_buf);
     result
 }
 
