@@ -14,15 +14,20 @@ use crate::{CommandBuilder, PtySize};
 #[test]
 fn rejected_spawn_releases_pty_descriptors() {
     const PROBE_ENV: &str = "ASYNC_XPTY_REJECTED_SPAWN_PROBE";
+    const PROBE_OK: &str = "Rejected spawn descriptor probe completed";
     if std::env::var_os(PROBE_ENV).is_none() {
         // Count descriptors in a subprocess so parallel tests cannot change them.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::rejected_spawn_releases_pty_descriptors"])
+            .args([
+                "--exact",
+                "tests::rejected_spawn_releases_pty_descriptors",
+                "--nocapture",
+            ])
             .env(PROBE_ENV, "1")
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(PROBE_OK),
             "isolated spawn probe failed: {}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -34,17 +39,43 @@ fn rejected_spawn_releases_pty_descriptors() {
         .enable_all()
         .build()
         .unwrap();
-    let before = std::fs::read_dir("/dev/fd").unwrap().count();
-    let error = runtime
-        .block_on(CommandBuilder::new("/bin/sh").arg("bad\0argument").spawn())
-        .err()
-        .expect("an argument containing NUL must be rejected");
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(
-        std::fs::read_dir("/dev/fd").unwrap().count(),
-        before,
-        "rejected spawn retained PTY descriptors"
+    let rejected = [
+        ("program", CommandBuilder::new("bad\0program")),
+        (
+            "argument",
+            CommandBuilder::new("/bin/sh").arg("bad\0argument"),
+        ),
+        (
+            "environment key",
+            CommandBuilder::new("/bin/sh").env("bad\0key", "value"),
+        ),
+        (
+            "environment value",
+            CommandBuilder::new("/bin/sh").env("KEY", "bad\0value"),
+        ),
+        (
+            "working directory",
+            CommandBuilder::new("/bin/sh").current_dir("bad\0directory"),
+        ),
+    ];
+    let mut leaks = Vec::new();
+    for (field, command) in rejected {
+        let before = std::fs::read_dir("/dev/fd").unwrap().count();
+        let error = runtime
+            .block_on(command.spawn())
+            .err()
+            .unwrap_or_else(|| panic!("accepted a NUL in the {field}"));
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{field}");
+        let after = std::fs::read_dir("/dev/fd").unwrap().count();
+        if after != before {
+            leaks.push((field, before, after));
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "rejected spawn retained PTY descriptors: {leaks:?}"
     );
+    println!("{PROBE_OK}");
 }
 
 /// SC-01: Basic PTY spawn returns a valid PID.
