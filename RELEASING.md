@@ -248,7 +248,8 @@ stops for review. Read back the release body as a Unicode string through
 Rehash the local notes file again and compare its Unicode text exactly with
 the remote body; a difference stops
 for review. Read back the tag and URL too. For the completed first release,
-this verification preceded closing issue #25.
+this verification preceded closing issue #25. The final check confirmed
+that the issue was closed.
 
 For a later version, confirm immediately before upload that the approved
 crates.io account remains an owner of the existing crate, can publish a new
@@ -263,8 +264,8 @@ checks.
 
 `release.yml` verifies authentication. The pinned action exchanges a GitHub
 OIDC credential for a temporary, publication-capable crates.io token and
-revokes it in the post step. The workflow has no upload step or separate
-token consumer.
+attempts to revoke it in the post step. The workflow has no upload step or
+separate token consumer.
 
 1. Before merging the reviewed workflow, configure the GitHub environment
    `crates-io`. Use a custom deployment policy with one literal `main`
@@ -281,15 +282,18 @@ token consumer.
    Stop if a GitHub publisher could already match the repository and
    workflow with either the same environment or no environment. Compare
    repository and environment names case-insensitively.
-3. Create one temporary GitHub publisher for `khiops/async-xpty`,
-   `release.yml`, and `crates-io`. Confirm that its ID and fields form the
-   only change to the publisher list. If the response is uncertain, go
-   straight to cleanup. Otherwise record the expected SHA of `main` and
-   dispatch the workflow on that branch once. Keep the run ID returned by
-   GitHub. Before approving attempt 1, check the event, branch, expected
+3. On the crates.io settings page for the crate `async-xpty`, create one
+   temporary GitHub publisher for `khiops/async-xpty`, `release.yml`, and
+   `crates-io`. Read the full publisher list again and confirm that the
+   only change is a row with a new ID and those exact fields. If the
+   response is uncertain, go straight to cleanup. Otherwise record the
+   expected SHA of `main` and dispatch the workflow on that branch once.
+   Keep the run ID returned by GitHub. Before approving attempt 1, check
+   the event, branch, expected
    SHA, reviewed workflow blob, pending environment and assigned reviewer.
-   Re-read the protections and exact publisher, then record who approves
-   that deployment. If dispatch returns no run ID, do not approve a run
+   Re-read the environment protections, complete branch and tag policy
+   list, and exact publisher, then record who approves that deployment.
+   If dispatch returns no run ID, do not approve a run
    found in a list. Reconcile an uncertain approval by reading the known
    run, without repeating the approval.
 4. Require the exact attempt to finish successfully. The action must log
@@ -298,13 +302,16 @@ token consumer.
    `Token revoked successfully` in the post step. Keep credentials and
    raw error responses out of the proof.
    Stop on uncertainty. Reconcile from readback before making any further
-   change, and do not repeat a create, dispatch, or approval.
+   change. Do not repeat a create, dispatch, or approval, or rerun the
+   workflow or any of its jobs.
 5. Before removing the temporary publisher, recheck the authenticated
    owner, provider, ID and fields. Remove only the row attributable to
    this check. If the response is uncertain, read again before taking any
    further action. Verify that the refreshed publisher list matches the
-   baseline. An unchanged list after an uncertain create, without an
-   attributed row, leaves creation uncertain. Record any uncertainty about
+   baseline. If creation was uncertain and the row cannot be attributed,
+   an unchanged list does not resolve it. Report the publisher as
+   potentially active, preserve the environment, and wait for the
+   maintainer to decide what to do next. Record any uncertainty about
    token revocation, publisher removal, or the complete version list
    separately. Verify again that the complete list, including yanked
    versions, contains only `1.0.0`. Recreate the binding only for the
