@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 use super::{
@@ -41,6 +41,44 @@ async fn controlled_process() -> (ControlledProcess, mpsc::Sender<io::Result<Vec
         leftover_offset: 0,
     }));
     (ControlledProcess(process), sender)
+}
+
+#[tokio::test]
+async fn watcher_keeps_the_native_handle_when_process_owner_drops() {
+    let process = super::spawn(crate::CommandBuilder::new("cmd.exe").args([
+        "/d",
+        "/q",
+        "/c",
+        "set /p X= & exit /b 23",
+    ]))
+    .await
+    .unwrap();
+    let direct = process.kill_tree_scope() == crate::KillTreeScope::DirectProcess;
+    let watcher_owns_handle = Arc::strong_count(&process.process_handle) > 1;
+    let handle = Arc::downgrade(&process.process_handle);
+    let mut exit = process.exit_rx.clone();
+    let mut writer = process.writer();
+    drop(process);
+    if direct {
+        writer.write_all(b"\r\n").await.unwrap();
+    }
+    drop(writer);
+
+    let status = tokio::time::timeout(Duration::from_secs(5), wait_for_published_exit(&mut exit))
+        .await
+        .expect("watcher publishes the exit")
+        .expect("watcher can read the exit status");
+    assert!(
+        watcher_owns_handle,
+        "watcher only held a raw process handle"
+    );
+    assert!(
+        handle.upgrade().is_none(),
+        "watcher retained the process handle"
+    );
+    if direct {
+        assert_eq!(status.code(), Some(23));
+    }
 }
 
 #[test]

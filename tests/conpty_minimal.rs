@@ -52,6 +52,25 @@ fn conpty_cmd_survives_3s() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn conpty_kill_terminates_the_direct_process() {
+    use async_xpty::CommandBuilder;
+    use tokio::time::{timeout, Duration};
+
+    let mut process = CommandBuilder::new("cmd.exe")
+        .args(["/d", "/q", "/c", "set /p X= & exit /b 23"])
+        .spawn()
+        .await
+        .expect("spawn test process");
+    process.kill().expect("terminate direct test process");
+    let status = timeout(Duration::from_secs(5), process.wait())
+        .await
+        .expect("test process exits after kill")
+        .expect("read test process status");
+    assert_eq!(status.code(), Some(1));
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn conpty_writer_reaches_shell() {
     use async_xpty::CommandBuilder;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
