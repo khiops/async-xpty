@@ -94,7 +94,8 @@ arguments, files, shell history, and logs.
    the candidate SHA and packaged `Cargo.lock` against the checkout lock.
    Inspect the packaged README's conditional registry and pinned-Git
    instructions. Archive gzip bytes need not agree if the files do.
-4. In a separate temporary consumer, compile the README quick start using
+4. In a separate temporary consumer, unset `CARGO_RESOLVER_LOCKFILE_PATH`
+   so Cargo writes the consumer's own lockfile. Compile the README quick start using
    `async-xpty = "=<version>"` plus a temporary `[patch.crates-io]` path to the
    freshly extracted package. This tests the packaged code and instructions
     before the version exists in the public index. Use the same tokenless
@@ -155,7 +156,8 @@ and checkout rules the upload uses, without creating an admission sentinel.
 Confirm the approved personal crates.io account and its verified email
 before pushing the tag. For 1.0.0, use a short-lived token permitted to
 create a crate. For a later manual release, use a short-lived token
-permitted to publish another version of the already owned crate. If the
+permitted to publish another version of the already owned crate. Check the
+issuer, expiration, and effective scope for this crate and operation. If the
 crate requires Trusted Publishing, use the separately configured workflow
 instead of the manual upload below. If that workflow is unavailable, stop
 before pushing the tag.
@@ -166,8 +168,8 @@ as an explicit target, for example `git tag -s v1.0.0 -m "async-xpty 1.0.0"
  the approved maintainer key. Require
  `git rev-parse --verify "refs/tags/v<version>^{commit}"` to equal
 the approved candidate SHA. Record its tag-object ID, signer fingerprint and
-peeled commit in the private record **before** pushing it. Then push only
-that tag to the verified repository.
+peeled commit in the private record **before** pushing it. Push the exact tag
+with `git push --no-follow-tags origin refs/tags/v<version>:refs/tags/v<version>`.
 Read the remote tag object and peeled commit back after the push, even
 when the push reported success. If the remote tag already exists, continue
 only if its signed object and peeled commit match the record and the peeled
@@ -177,8 +179,10 @@ or divergent read stops the upload; never replace a divergent tag. A later
 preflight failure stops the upload while leaving a valid pushed tag in place.
 
 For the manual upload, keep the same isolated `CARGO_HOME` and source
-configuration used for the dry-runs. Confirm the selected token is the one
-checked before pushing the tag. Immediately before upload, recheck name
+configuration used for the dry-runs. Immediately before upload, verify the
+issuer, expiration, and effective scope of the selected token again. If it
+expired before any upload attempt, create an eligible replacement from the
+same approved account and recheck the existing tag before continuing. Recheck name
 absence for the first release, or ownership and target-version absence for a
 later release. Supply the token only as
 `CARGO_REGISTRY_TOKEN` to the process running the
@@ -225,7 +229,8 @@ release and investigate; the published version cannot be overwritten.
 
 Compile a fresh consumer with the README's exact `async-xpty = "=<version>"`
 dependency, without a local patch, source replacement, inherited Cargo
-override, or mirror. Confirm the lockfile resolves that exact version from
+override, or mirror. Unset `CARGO_RESOLVER_LOCKFILE_PATH` for this consumer,
+so it uses its own lockfile. Confirm the lockfile resolves that exact version from
 the public crates.io index. Inspect the versioned crates.io page separately
 to confirm its rendered README shows the installation instructions.
 

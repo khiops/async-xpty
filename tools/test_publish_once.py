@@ -417,11 +417,20 @@ class PublishOnceTests(unittest.TestCase):
         self.assertEqual(publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0), 0)
 
     def test_sub90_ci_refuses_before_sentinel(self) -> None:
-        self.set_release_version("1.0.1")
-        self.update_ci(lambda evidence: evidence["jobs"]["macos"].update(covered=89))
-        with self.assertRaisesRegex(publisher.ReleaseRefused, "below 90%"):
-            publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
-        self.assertFalse((self.authority / "admission.json").exists())
+        for version in ("1.0.0", "1.0.1"):
+            self.set_release_version(version)
+            for platform in ("linux", "macos", "windows"):
+                with self.subTest(version=version, platform=platform):
+                    def set_counts(evidence: dict) -> None:
+                        for label, job in evidence["jobs"].items():
+                            job.update(covered=90, total=101 if label == platform else 100)
+
+                    self.update_ci(set_counts)
+                    launch = mock.Mock(return_value=0)
+                    with self.assertRaisesRegex(publisher.ReleaseRefused, f"{platform} source coverage is below 90%"):
+                        publisher.publish_once(self.checkout, self.authority, self.approval, launch=launch)
+                    launch.assert_not_called()
+                    self.assertFalse((self.authority / "admission.json").exists())
 
     def test_informational_ci_refuses_before_sentinel(self) -> None:
         self.update_ci(lambda evidence: evidence["jobs"]["linux"].update(strict=False))
@@ -429,24 +438,24 @@ class PublishOnceTests(unittest.TestCase):
             publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
         self.assertFalse((self.authority / "admission.json").exists())
 
-    def set_release_version(self, version: str) -> None:
+    def set_release_version(self, version: str, *, name: str = "async-xpty") -> None:
         (self.checkout / "Cargo.toml").write_text(
-            f'[package]\nname = "async-xpty"\nversion = "{version}"\n', encoding="utf-8"
+            f'[package]\nname = "{name}"\nversion = "{version}"\n', encoding="utf-8"
         )
-        self.approval.update(version=version, tag=f"v{version}")
+        self.approval.update(crate=name, version=version, tag=f"v{version}")
         manifest_path = self.authority / "package-files.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["version"] = version
+        manifest.update(crate=name, version=version)
         self.update_receipt("package-files.json", manifest, "manifest_sha256")
         receipts_path = self.authority / "dry-runs.json"
         receipts = json.loads(receipts_path.read_text(encoding="utf-8"))
         for result in (*receipts["runs"], receipts["consumer"]):
             result["manifest_sha256"] = self.approval["manifest_sha256"]
-        receipts["consumer"]["dependency"] = f'async-xpty = "={version}"'
+        receipts["consumer"]["dependency"] = f'{name} = "={version}"'
         self.update_receipt("dry-runs.json", receipts, "dry_runs_sha256")
         preflight_path = self.authority / "preflight.json"
         preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
-        preflight.update(version=version, tag=f"v{version}")
+        preflight.update(crate=name, version=version, tag=f"v{version}")
         preflight_path.write_text(json.dumps(preflight), encoding="utf-8")
         self.approval["preflight_sha256"] = _digest_file(preflight_path)
 
@@ -454,6 +463,8 @@ class PublishOnceTests(unittest.TestCase):
         def set_measurement(evidence: dict) -> None:
             for job in evidence["jobs"].values():
                 job.update(strict=False, covered=84)
+            evidence["jobs"]["linux"]["covered"] = 0
+            evidence["jobs"]["macos"]["covered"] = 100
 
         self.update_ci(set_measurement)
 
@@ -473,16 +484,33 @@ class PublishOnceTests(unittest.TestCase):
                     publisher.publish_once(self.checkout, self.authority, self.approval, launch=lambda *_: 0)
                 self.assertFalse((self.authority / "admission.json").exists())
 
-    def test_strict_coverage_accepts_later_version_at_threshold(self) -> None:
-        self.set_release_version("1.0.1")
+    def test_informational_coverage_refuses_another_crate_at_first_version(self) -> None:
+        self.set_release_version("1.0.0", name="another-crate")
+        self.set_informational_coverage()
         launch = mock.Mock(return_value=0)
-        self.assertEqual(publisher.publish_once(self.checkout, self.authority, self.approval, launch=launch), 0)
-        launch.assert_called_once()
+        with self.assertRaisesRegex(publisher.ReleaseRefused, "strict result"):
+            publisher.publish_once(self.checkout, self.authority, self.approval, launch=launch)
+        launch.assert_not_called()
+
+    def test_strict_coverage_preflight_accepts_both_versions_at_threshold(self) -> None:
+        for version in ("1.0.0", "1.0.1"):
+            with self.subTest(version=version):
+                self.set_release_version(version)
+                (self.authority / "approval.json").write_text(json.dumps(self.approval), encoding="utf-8")
+                with mock.patch.object(
+                    sys, "argv",
+                    ["publish_once.py", "--checkout", str(self.checkout), "--authority", str(self.authority), "--check-only"],
+                ):
+                    self.assertEqual(publisher.main(), 0)
+                self.assertFalse((self.authority / "admission.json").exists())
 
     def test_first_release_refuses_mixed_or_invalid_coverage_mode(self) -> None:
         self.set_release_version("1.0.0")
         self.set_informational_coverage()
-        for platform, flags in (("macos", {"strict": True}), ("linux", {"strict": 0}), ("windows", {})):
+        for platform, flags in (
+            ("macos", {"strict": True}), ("linux", {"strict": 0}),
+            ("windows", {"strict": 0}), ("windows", {}),
+        ):
             with self.subTest(platform=platform, flags=flags):
                 self.set_informational_coverage()
 
@@ -502,11 +530,20 @@ class PublishOnceTests(unittest.TestCase):
         self.set_release_version("1.0.0")
         for bad_fields, diagnostic in (
             ({"checkout_sha": "0" * 40}, "CI identity"),
+            ({"attempt": 2}, "CI identity"),
+            ({"run_id": 43}, "CI identity"),
+            ({"conclusion": "failure"}, "CI identity"),
             ({"covered": 101}, "coverage counts are invalid"),
+            ({"covered": -1}, "coverage counts are invalid"),
+            ({"covered": 84.0}, "coverage counts are invalid"),
+            ({"total": 0, "covered": 0}, "coverage counts are invalid"),
         ):
             with self.subTest(bad_fields=bad_fields):
                 self.set_informational_coverage()
-                self.update_ci(lambda evidence: evidence["jobs"]["windows"].update({"checkout_sha": SHA, **bad_fields}))
+                self.update_ci(lambda evidence: evidence["jobs"]["windows"].update({
+                    "checkout_sha": SHA, "attempt": 1, "run_id": 42,
+                    "conclusion": "success", "total": 100, **bad_fields,
+                }))
                 launch = mock.Mock(return_value=0)
                 with self.assertRaisesRegex(publisher.ReleaseRefused, diagnostic):
                     publisher.publish_once(self.checkout, self.authority, self.approval, launch=launch)
@@ -710,6 +747,8 @@ class PublishOnceTests(unittest.TestCase):
             ],
         ), mock.patch.object(publisher.subprocess, "Popen", return_value=child) as launched, mock.patch.dict(
             os.environ, {"CARGO_RESOLVER_LOCKFILE_PATH": str(self.authority / "Cargo.lock")}
+        ), mock.patch.object(
+            publisher.shutil, "which", side_effect=lambda name: sys.executable if name == "cargo" else None
         ):
             self.assertEqual(publisher.main(), 0)
         self.assertEqual(launched.call_count, 1)
@@ -718,8 +757,9 @@ class PublishOnceTests(unittest.TestCase):
         self.assertEqual(cargo_env["CARGO_REGISTRY_TOKEN"], "test-token")
         self.assertEqual(cargo_env["CARGO_RESOLVER_LOCKFILE_PATH"], str(self.checkout.resolve() / "Cargo.lock"))
         self.assertEqual(
-            launched.call_args.args[0][1:],
+            launched.call_args.args[0],
             [
+                sys.executable,
                 "--config", 'registry.credential-provider="cargo:token"',
                 "--config", 'registries.crates-io.protocol="sparse"',
                 "--config", "net.git-fetch-with-cli=false",
