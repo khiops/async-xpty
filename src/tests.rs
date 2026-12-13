@@ -75,6 +75,40 @@ fn rejected_spawn_releases_pty_descriptors() {
         leaks.is_empty(),
         "rejected spawn retained PTY descriptors: {leaks:?}"
     );
+
+    // Limit only the isolated test process. Filling the remaining slots makes
+    // pipe creation fail after openpty has acquired both PTY descriptors.
+    let mut limit = MaybeUninit::<libc::rlimit>::uninit();
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) },
+        0
+    );
+    let mut limit = unsafe { limit.assume_init() };
+    limit.rlim_cur = limit.rlim_cur.min(128);
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    let mut filler = Vec::new();
+    loop {
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => filler.push(file),
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                break;
+            }
+        }
+    }
+
+    let spawn = || runtime.block_on(CommandBuilder::new("/bin/sh").arg("-c").arg("exit").spawn());
+    assert_eq!(spawn().err().unwrap().raw_os_error(), Some(libc::EMFILE));
+    drop(filler.pop().expect("need one slot for each PTY descriptor"));
+    drop(filler.pop().expect("need two free slots"));
+    drop(nix::pty::openpty(None, None).expect("two slots must be enough to open a PTY"));
+    for _ in 0..3 {
+        let error = spawn().err().expect("spawn should report a full fd table");
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+        let first = std::fs::File::open("/dev/null").expect("first PTY descriptor leaked");
+        let second = std::fs::File::open("/dev/null").expect("second PTY descriptor leaked");
+        drop((first, second));
+    }
     println!("{PROBE_OK}");
 }
 
