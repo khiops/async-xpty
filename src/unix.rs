@@ -401,10 +401,6 @@ pub async fn spawn(cmd: CommandBuilder) -> io::Result<UnixPtyProcess> {
     // Before the fork, so the child's program never sees the PTY without it.
     enable_utf8_input(result.slave.as_raw_fd());
 
-    // Detach ownership from nix so we can close fds manually after fork.
-    let master_owned_raw = result.master.into_raw_fd();
-    let slave_owned_raw = result.slave.into_raw_fd();
-
     // Prepare execvp args before forking so we don't allocate in child.
     let prog_cstr = to_cstring(&cmd.program)?;
     let mut argv_cstr: Vec<CString> = Vec::with_capacity(1 + cmd.args.len());
@@ -470,6 +466,10 @@ pub async fn spawn(cmd: CommandBuilder) -> io::Result<UnixPtyProcess> {
     let (pipe_read, pipe_write) = create_cloexec_pipe()?;
 
     // ── 3. Fork ───────────────────────────────────────────────────────────────
+    // Keep ownership through fallible preparation. The fork arms close or
+    // take ownership of these raw descriptors explicitly.
+    let master_owned_raw = result.master.into_raw_fd();
+    let slave_owned_raw = result.slave.into_raw_fd();
     let fork_res = unsafe { libc::fork() };
     match fork_res {
         -1 => {
