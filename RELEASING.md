@@ -94,8 +94,9 @@ arguments, files, shell history, and logs.
    the candidate SHA and packaged `Cargo.lock` against the checkout lock.
    Inspect the packaged README's conditional registry and pinned-Git
    instructions. Archive gzip bytes need not agree if the files do.
-4. In a separate temporary consumer, unset `CARGO_RESOLVER_LOCKFILE_PATH`
-   so Cargo writes the consumer's own lockfile. Compile the README quick start using
+4. In a separate temporary consumer, set `CARGO_RESOLVER_LOCKFILE_PATH` for
+   that invocation to the absolute path of the consumer's own `Cargo.lock`.
+   Compile the README quick start using
    `async-xpty = "=<version>"` plus a temporary `[patch.crates-io]` path to the
    freshly extracted package. This tests the packaged code and instructions
     before the version exists in the public index. Use the same tokenless
@@ -179,12 +180,14 @@ or divergent read stops the upload; never replace a divergent tag. A later
 preflight failure stops the upload while leaving a valid pushed tag in place.
 
 For the manual upload, keep the same isolated `CARGO_HOME` and source
-configuration used for the dry-runs. Immediately before upload, verify the
-issuer, expiration, and effective scope of the selected token again. If it
-expired before any upload attempt, create an eligible replacement from the
-same approved account and recheck the existing tag before continuing. Recheck name
-absence for the first release, or ownership and target-version absence for a
-later release. Supply the token only as
+configuration used for the dry-runs. Complete the remote tag readback and
+check name absence for the first release, or ownership and target-version
+absence for a later release. Just before invoking the runner, verify the
+issuer, effective scope, and remaining validity of the token again. Allow
+enough time for Cargo's preflight and registry request. If the token expired
+or has too little time left before any upload attempt, create an eligible
+replacement from the same approved account and repeat the tag, registry, and
+final token checks in that order. Supply the token only as
 `CARGO_REGISTRY_TOKEN` to the process running the
 following command; do not put it in `approval.json`. The runner forces
 `cargo:token` as the credential provider, selects sparse protocol for
@@ -229,8 +232,8 @@ release and investigate; the published version cannot be overwritten.
 
 Compile a fresh consumer with the README's exact `async-xpty = "=<version>"`
 dependency, without a local patch, source replacement, inherited Cargo
-override, or mirror. Unset `CARGO_RESOLVER_LOCKFILE_PATH` for this consumer,
-so it uses its own lockfile. Confirm the lockfile resolves that exact version from
+override, or mirror. Set `CARGO_RESOLVER_LOCKFILE_PATH` for that invocation
+to the absolute path of this consumer's own `Cargo.lock`. Confirm the lockfile resolves that exact version from
 the public crates.io index. Inspect the versioned crates.io page separately
 to confirm its rendered README shows the installation instructions.
 
