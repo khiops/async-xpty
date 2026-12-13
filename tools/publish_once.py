@@ -406,8 +406,6 @@ def publish_once(
             'registries.crates-io.protocol="sparse"',
             "--config",
             "net.git-fetch-with-cli=false",
-            "--config",
-            f"resolver.lockfile-path={json.dumps((repo / 'Cargo.lock').as_posix(), ensure_ascii=False)}",
             "publish",
             "--no-verify",
             "--locked",
@@ -415,6 +413,7 @@ def publish_once(
             "crates-io",
         ]
         env = os.environ.copy()
+        env["CARGO_RESOLVER_LOCKFILE_PATH"] = str(repo / "Cargo.lock")
         # The reservation is already durable. Any launch exception is ambiguous.
         _append_event(
             events_path,

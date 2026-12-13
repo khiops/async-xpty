@@ -64,11 +64,15 @@ arguments, files, shell history, and logs.
     `CARGO_REGISTRY_TOKEN` nor `CARGO_REGISTRIES_CRATES_IO_TOKEN` nor another
     registry credential is in the dry-run environment. Use a separate
     `CARGO_HOME` with no credentials file, credential helper, or credential
-    environment variable; inspect its configuration before running build
-    scripts. Run:
+    environment variable. Set `CARGO_REGISTRIES_CRATES_IO_PROTOCOL` to
+    `sparse` and `CARGO_NET_GIT_FETCH_WITH_CLI` to `false`. Check the Cargo
+    home, checkout and its ancestor directories for Cargo configuration,
+    and remove inherited source overrides from the release shell. Use the
+    public registry without source replacement for both dry-runs and upload.
+    Run:
 
    ```text
-   cargo --config 'registries.crates-io.protocol="sparse"' --config net.git-fetch-with-cli=false publish --dry-run --locked --registry crates-io
+   cargo publish --dry-run --locked --registry crates-io
    ```
 
    Both must exit zero with no warning except Cargo's expected `aborting
@@ -136,8 +140,9 @@ Before pushing the tag, recheck the complete approved preflight, registry
 name/version state, GitHub destination `github.com/khiops/async-xpty`, and clean checkout.
 Use the GitHub identity that will finish the release. Check that it can read
 both draft and published releases and has repository write privileges with a
-credential that can create a release and close the issue. For the tag push,
-verify the effective push URL resolves to that same github.com repository.
+credential that can create a release and close the issue. Before pushing the
+tag, run `git remote get-url --push --all origin` and require exactly one
+effective URL, pointing to that same github.com repository.
 List all GitHub releases with pagination, including drafts, for the approved
 tag. A draft, a divergent published release, or an incomplete read stops the
 procedure before the tag push. Use `--repo github.com/khiops/async-xpty` for
@@ -146,6 +151,15 @@ destination.
 Run `python tools/publish_once.py --check-only --checkout <clean checkout>
 --authority <private directory>` without a token to validate the same dossier
 and checkout rules the upload uses, without creating an admission sentinel.
+
+Confirm the approved personal crates.io account and its verified email
+before pushing the tag. For 1.0.0, use a short-lived token permitted to
+create a crate. For a later manual release, use a short-lived token
+permitted to publish another version of the already owned crate. If the
+crate requires Trusted Publishing, use the separately configured workflow
+instead of the manual upload below. If that workflow is unavailable, stop
+before pushing the tag.
+
 Create an annotated signed `v<version>` tag with the approved candidate SHA
 as an explicit target, for example `git tag -s v1.0.0 -m "async-xpty 1.0.0"
 <approved SHA>`. Verify its signature with `git tag -v v<version>` against
@@ -162,19 +176,15 @@ and before creating or reconciling the GitHub release. An unavailable
 or divergent read stops the upload; never replace a divergent tag. A later
 preflight failure stops the upload while leaving a valid pushed tag in place.
 
-Before pushing the tag, verify the approved personal crates.io account has a
-confirmed email and create a short-lived token with permission to publish a
-new crate. Confirm the selected account and token scope before creating it. Use a fresh
-upload shell with no previous Cargo registry token or credential selected;
-pass only the token just created for this account as `CARGO_REGISTRY_TOKEN`.
-If its account provenance is uncertain, stop before invoking the runner.
-Recheck that
-the first crate name remains absent immediately before the upload; a present
-or indeterminate response stops. Supply the token only as
+For the manual upload, keep the same isolated `CARGO_HOME` and source
+configuration used for the dry-runs. Confirm the selected token is the one
+checked before pushing the tag. Immediately before upload, recheck name
+absence for the first release, or ownership and target-version absence for a
+later release. Supply the token only as
 `CARGO_REGISTRY_TOKEN` to the process running the
 following command; do not put it in `approval.json`. The runner forces
-`cargo:token` as the credential provider, uses the public sparse index, pins
-the checkout's lockfile and disables external Git fetching. It runs the
+`cargo:token` as the credential provider, selects sparse protocol for
+crates.io, pins the checkout's lockfile and disables CLI Git fetching. It runs the
 authenticated upload with `--no-verify`. Both full verification builds already ran without a
 token, so dependency build scripts do not inherit it during upload.
 
