@@ -270,15 +270,17 @@ separate token consumer.
 1. Before merging the reviewed workflow, configure the GitHub environment
    `crates-io`. Use a custom deployment policy with one literal `main`
    branch rule and zero tag rules.
-   Require review by `oorabona`, allow self-review for this check, and
+   Require `oorabona` as the sole reviewer, allow self-review for this check, and
    disable administrative bypass. Read back the environment and complete
    policy list. Keep the environment after the check.
 2. Before creating a publisher, verify that the merged workflow blob
-   matches the reviewed file and read back the environment protections
-   again. Confirm the authenticated crates.io session is the direct owner
+   matches the reviewed file and read back the environment protections and
+   complete branch and tag policy list from step 1. Confirm the
+   authenticated crates.io session is the direct owner
    with a verified email and the linked GitHub login `oorabona`. Record
-   the full publisher list by provider, ID and fields, and verify that the
-   complete version list, including yanked versions, contains only `1.0.0`.
+   the full publisher list for the crate `async-xpty` by provider, ID and
+   fields. Verify that the complete version list for the same crate,
+   including yanked versions, contains only `1.0.0`.
    Stop if a GitHub publisher could already match the repository and
    workflow with either the same environment or no environment. Compare
    repository and environment names case-insensitively.
@@ -286,33 +288,36 @@ separate token consumer.
    temporary GitHub publisher for `khiops/async-xpty`, `release.yml`, and
    `crates-io`. Read the full publisher list again and confirm that the
    only change is a row with a new ID and those exact fields. If the
-   response is uncertain, go straight to cleanup. Otherwise record the
+   response is uncertain or the readback is incomplete or differs, go
+   straight to cleanup without dispatching. Otherwise record the
    expected SHA of `main` and dispatch the workflow on that branch once.
-   Keep the run ID returned by GitHub. Before approving attempt 1, check
-   the event, branch, expected
-   SHA, reviewed workflow blob, pending environment and assigned reviewer.
+   Keep the run ID returned by GitHub. Approve only attempt 1 of that run
+   with event `workflow_dispatch` on `refs/heads/main`, the recorded SHA,
+   the reviewed workflow blob, and a pending `crates-io` deployment naming
+   `oorabona` as reviewer.
    Re-read the environment protections, complete branch and tag policy
    list, and exact publisher, then record who approves that deployment.
    If dispatch returns no run ID, do not approve a run
    found in a list. Reconcile an uncertain approval by reading the known
    run, without repeating the approval.
 4. Require the exact attempt to finish successfully. The action must log
-   the crates.io destination, `Retrieved JWT token successfully` and
-   `Retrieved token successfully` in the main step, then
+   the crates.io destination and `Retrieved JWT token successfully`,
+   followed by `Retrieved token successfully` in the main step, then
    `Token revoked successfully` in the post step. Keep credentials and
    raw error responses out of the proof.
    Stop on uncertainty. Reconcile from readback before making any further
    change. Do not repeat a create, dispatch, or approval, or rerun the
    workflow or any of its jobs.
-5. Before removing the temporary publisher, recheck the authenticated
-   owner, provider, ID and fields. Remove only the row attributable to
-   this check. If the response is uncertain, read again before taking any
-   further action. Verify that the refreshed publisher list matches the
-   baseline. If creation was uncertain and the row cannot be attributed,
-   an unchanged list does not resolve it. Report the publisher as
-   potentially active, preserve the environment, and wait for the
-   maintainer to decide what to do next. Record any uncertainty about
-   token revocation, publisher removal, or the complete version list
-   separately. Verify again that the complete list, including yanked
-   versions, contains only `1.0.0`. Recreate the binding only for the
-   reviewed uploader after #17.
+5. Before removing the temporary publisher for `async-xpty`, confirm the
+   authenticated owner, provider, ID and fields again. Remove only the
+   attributable row. If deletion responds ambiguously, read again without
+   repeating it. Confirm that the complete fresh publisher list matches
+   the recorded baseline. An unchanged list after uncertain creation with
+   no attributed row leaves the publisher potentially active. If the
+   baseline is unverified or differs, tell the maintainer which publisher
+   might remain, with its known fields, and preserve the environment and
+   all other rows. Stop for a maintainer decision if the row or publisher
+   baseline remains unverified. Independently check the full `async-xpty` version list,
+   including yanked versions, for `1.0.0` only. Record unavailable version
+   evidence separately from publisher removal and token revocation.
+   Recreate the binding only for the reviewed uploader after #17.
