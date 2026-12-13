@@ -29,8 +29,7 @@ use tokio::task;
 
 use windows_sys::Win32::Foundation::SetHandleInformation;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, S_OK,
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, S_OK,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::Console::{
@@ -101,35 +100,11 @@ impl Drop for SendHandle {
     }
 }
 
-/// Duplicate a handle so a blocking waiter has an independently valid owner.
-fn duplicate_handle(handle: HANDLE) -> io::Result<SendHandle> {
-    let mut duplicate = INVALID_HANDLE_VALUE;
-    // SAFETY: `handle` is a valid handle owned by this process, the current
-    // process pseudo-handles are valid for DuplicateHandle, and `duplicate` is
-    // writable for the duration of the call.
-    let ok = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            handle,
-            GetCurrentProcess(),
-            &mut duplicate,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(SendHandle(duplicate))
-    }
-}
-
-/// Wait for a process using an independently owned handle.
-fn wait_for_exit(wait_handle: SendHandle) -> io::Result<ExitStatus> {
+/// Wait for a process while keeping its handle alive.
+fn wait_for_exit(wait_handle: Arc<SendHandle>) -> io::Result<ExitStatus> {
     let h = wait_handle.0;
-    // SAFETY: `wait_handle` owns an independent duplicate that remains open
-    // until this function returns.
+    // SAFETY: the watcher's Arc keeps the handle open until this function
+    // returns, even if the public process handle is dropped during the wait.
     let wait_result = unsafe { WaitForSingleObject(h, INFINITE) };
     // WAIT_OBJECT_0 == 0; anything else is an error.
     if wait_result != 0 {
@@ -232,8 +207,8 @@ impl Drop for SendHpcon {
 pub struct WinPtyProcess {
     /// The pseudo-console handle.
     hpc: Arc<SendHpcon>,
-    /// The child process handle.
-    process_handle: SendHandle,
+    /// The child process handle, shared with the exit watcher.
+    process_handle: Arc<SendHandle>,
     /// Exit result published by the existing ConPTY watcher. This receiver
     /// does not keep the sender alive if that watcher stops unexpectedly.
     exit_rx: watch::Receiver<Option<SharedExit>>,
@@ -876,11 +851,11 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
     // (diagnostics removed)
 
     // Watcher: close pseudoconsole when child exits
-    let process_handle = SendHandle(pi.hProcess);
+    let process_handle = Arc::new(SendHandle(pi.hProcess));
     let (exit_tx, exit_rx) = watch::channel(None);
     {
         let hpc_watcher = Arc::clone(&hpc);
-        let watcher_handle = duplicate_handle(process_handle.0)?;
+        let watcher_handle = Arc::clone(&process_handle);
         task::spawn_blocking(move || {
             let result = wait_for_exit(watcher_handle);
             let _ = exit_tx.send(Some(Arc::new(result)));
