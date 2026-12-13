@@ -150,8 +150,8 @@ async fn dropping_a_pending_reader_still_wakes_the_other_reader() {
         let first_wake = Arc::new(ReadWake::default());
         let first_waker = Waker::from(Arc::clone(&first_wake));
         let last_waker = Waker::from(Arc::new(ReadWake::default()));
-        // The final prompt was observed above. Arm both readers before
-        // sending any input, and reject a wake from residual setup output.
+        // Arm both readers before typing. Reject any wake already delivered
+        // before input, then check the next wake and the response separately.
         for (reader, waker) in [(&mut first, &first_waker), (&mut second, &last_waker)] {
             loop {
                 let mut buf = ReadBuf::new(&mut bytes);

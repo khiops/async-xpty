@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::future::Future;
 use std::io;
 use std::io::{Read, Write};
 use std::os::windows::io::{FromRawHandle, IntoRawHandle};
@@ -254,6 +255,51 @@ async fn abandoned_pending_reader_does_not_hold_output_state() {
         Poll::Ready(Ok(()))
     ));
     assert_eq!(read_buf.filled(), b"Y");
+}
+
+#[tokio::test]
+async fn cancelled_read_with_retained_reader_does_not_strand_the_other_reader() {
+    let (process, sender) = controlled_process().await;
+    let mut remaining = process.reader();
+    let mut cancelled = process.reader();
+    let remaining_wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let cancelled_wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let remaining_waker = Waker::from(Arc::clone(&remaining_wakes));
+    let cancelled_waker = Waker::from(Arc::clone(&cancelled_wakes));
+    let mut remaining_context = Context::from_waker(&remaining_waker);
+    let mut cancelled_context = Context::from_waker(&cancelled_waker);
+    let mut remaining_byte = [0];
+    let mut cancelled_byte = [0];
+    {
+        let mut read = std::pin::pin!(remaining.read(&mut remaining_byte));
+        assert!(read.as_mut().poll(&mut remaining_context).is_pending());
+        {
+            let mut read = std::pin::pin!(cancelled.read(&mut cancelled_byte));
+            assert!(read.as_mut().poll(&mut cancelled_context).is_pending());
+            assert!(read.as_mut().poll(&mut cancelled_context).is_pending());
+            assert_eq!(Arc::strong_count(&cancelled_wakes), 3);
+        }
+
+        sender.try_send(Ok(vec![b'A'])).unwrap();
+        assert_eq!(remaining_wakes.0.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            read.as_mut().poll(&mut remaining_context),
+            Poll::Ready(Ok(1))
+        ));
+    }
+    assert_eq!(remaining_byte, *b"A");
+    assert!(cancelled_wakes.0.load(Ordering::SeqCst) <= 1);
+    let cancelled_wake_count = cancelled_wakes.0.load(Ordering::SeqCst);
+    let mut next = std::pin::pin!(remaining.read(&mut remaining_byte));
+    assert!(next.as_mut().poll(&mut remaining_context).is_pending());
+    sender.try_send(Ok(vec![b'B'])).unwrap();
+    assert_eq!(remaining_wakes.0.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        cancelled_wakes.0.load(Ordering::SeqCst),
+        cancelled_wake_count
+    );
+    assert_eq!(cancelled.read(&mut cancelled_byte).await.unwrap(), 1);
+    assert_eq!(cancelled_byte, *b"B");
 }
 
 #[tokio::test]
