@@ -123,7 +123,7 @@ async fn dropping_a_pending_reader_still_wakes_the_other_reader() {
     }
 
     let mut process = CommandBuilder::new("cmd.exe")
-        .args(["/d", "/q", "/k"])
+        .args(["/d", "/q", "/k", "prompt XPTY_READERS_READY$S"])
         .spawn()
         .await
         .expect("spawn test shell");
@@ -132,10 +132,9 @@ async fn dropping_a_pending_reader_still_wakes_the_other_reader() {
         let mut second = process.reader();
         let mut writer = process.writer();
         let mut bytes = [0; 1024];
-        writer.write_all(b"echo XPTY_READERS_READY\r\n").await?;
         let mut output = Vec::new();
         timeout(Duration::from_secs(5), async {
-            let marker = b"XPTY_READERS_READY\r\n";
+            let marker = b"XPTY_READERS_READY ";
             while !output.windows(marker.len()).any(|window| window == marker) {
                 let count = first.read(&mut bytes).await?;
                 if count == 0 {
@@ -151,8 +150,8 @@ async fn dropping_a_pending_reader_still_wakes_the_other_reader() {
         let first_wake = Arc::new(ReadWake::default());
         let first_waker = Waker::from(Arc::clone(&first_wake));
         let last_waker = Waker::from(Arc::new(ReadWake::default()));
-        // Drain any trailing shell prompt, then register both readers with
-        // distinct wakers before allowing the shell to produce more output.
+        // The final prompt was observed above. Arm both readers before
+        // sending any input, and reject a wake from residual setup output.
         for (reader, waker) in [(&mut first, &first_waker), (&mut second, &last_waker)] {
             loop {
                 let mut buf = ReadBuf::new(&mut bytes);
@@ -169,6 +168,13 @@ async fn dropping_a_pending_reader_still_wakes_the_other_reader() {
             }
         }
         drop(second);
+        tokio::select! {
+            biased;
+            _ = first_wake.0.notified() => {
+                return Err(io::Error::other("setup woke the first reader"));
+            }
+            _ = std::future::ready(()) => {}
+        }
 
         writer.write_all(b"set /a 6*7\r\n").await?;
         let woke = timeout(Duration::from_secs(2), first_wake.0.notified())
@@ -176,7 +182,10 @@ async fn dropping_a_pending_reader_still_wakes_the_other_reader() {
             .is_ok();
         output.clear();
         timeout(Duration::from_secs(5), async {
-            while !output.windows(4).any(|window| window == b"42\r\n") {
+            while !output
+                .split_inclusive(|&byte| byte == b'\n')
+                .any(|line| line == b"42\r\n")
+            {
                 let count = first.read(&mut bytes).await?;
                 if count == 0 {
                     return Err(io::Error::other("shell exited before producing the result"));

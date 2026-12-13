@@ -233,7 +233,10 @@ async fn abandoned_pending_reader_does_not_hold_output_state() {
         .is_pending());
     drop(abandoned);
     assert_eq!(Arc::strong_count(&abandoned_wakes), 1);
-    sender.send(Ok(b"Z".to_vec())).await.unwrap();
+    assert_eq!(Arc::strong_count(&superseded_wakes), 1);
+    assert_eq!(first_wakes.0.load(Ordering::SeqCst), 0);
+    assert_eq!(second_wakes.0.load(Ordering::SeqCst), 0);
+    sender.send(Ok(b"ZY".to_vec())).await.unwrap();
     assert_eq!(superseded_wakes.0.load(Ordering::SeqCst), 0);
     assert_eq!(first_wakes.0.load(Ordering::SeqCst), 1);
     assert_eq!(second_wakes.0.load(Ordering::SeqCst), 1);
@@ -244,6 +247,13 @@ async fn abandoned_pending_reader_does_not_hold_output_state() {
         Poll::Ready(Ok(()))
     ));
     assert_eq!(read_buf.filled(), b"Z");
+    assert_eq!(Arc::strong_count(&second_wakes), 2);
+    let mut read_buf = ReadBuf::new(&mut first_byte);
+    assert!(matches!(
+        Pin::new(&mut first).poll_read(&mut first_context, &mut read_buf),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(read_buf.filled(), b"Y");
 }
 
 #[tokio::test]
