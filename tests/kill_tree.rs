@@ -820,10 +820,13 @@ mod windows {
             .output()
             .expect("winget (App Installer) must be installed and start outside the terminals");
         assert!(output.status.success(), "winget --version: {output:?}");
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        assert!(version.starts_with('v'), "winget --version: {version:?}");
+        version
     }
 
-    /// Terminal output without its escape sequences.
+    /// Terminal output without the escape sequences ConPTY writes around winget's
+    /// text: a window title ended by BEL, and sequences ended by a letter.
     fn visible_text(output: &[u8]) -> String {
         let output = String::from_utf8_lossy(output);
         let mut chars = output.chars();
@@ -884,6 +887,8 @@ mod windows {
         tokio::time::timeout(limit, first.process_mut().wait()).await??;
 
         // The second terminal outlives the first one, and still reads its input.
+        let ended = tokio::time::timeout(Duration::from_millis(500), second.process_mut().wait());
+        assert!(ended.await.is_err(), "winget ended before Enter");
         second.process().writer().write_all(b"\r").await?;
         let status = tokio::time::timeout(limit, second.process_mut().wait()).await??;
         assert_eq!(status.code(), Some(0));

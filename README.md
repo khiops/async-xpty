@@ -94,9 +94,10 @@ Run `cargo doc --no-deps --open` from a checkout for the full API reference.
   gone, and descendants that call `setsid()` escape it. On Windows, `kill()`
   fails for an exited process.
 - **Windows launch diagnostics** use the `async_xpty::windows::spawn` tracing
-  target. A warning records a launch that failed. When Windows refuses the job,
-  the child runs without it and the refusal is logged at debug level. The events
-  include the failing step and its Windows error code.
+  target. A warning records a child process that could not be created or
+  started. When Windows refuses the job, the launch goes on without it and the
+  refusal is logged at debug level. The events include the failing step and its
+  Windows error code.
 
 ## License
 

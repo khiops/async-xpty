@@ -843,12 +843,17 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
                 target: "async_xpty::windows::spawn",
                 stage = failure.stage,
                 os_error = failure.error.raw_os_error(),
-                "ConPTY process runs without a job"
+                "ConPTY process could not join a job of its own"
             );
             (None, KillTreeScope::DirectProcess)
         }
     };
-    let watcher_handle = duplicate_handle(child.process())?;
+    let watcher_handle = duplicate_handle(child.process()).map_err(|error| {
+        report_launch_failure(LaunchFailure {
+            stage: "DuplicateHandle",
+            error,
+        })
+    })?;
     let process_handle = child.resume().map_err(report_launch_failure)?;
 
     // Watcher: close pseudoconsole when child exits
