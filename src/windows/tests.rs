@@ -12,8 +12,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    start_io_pumps, wait_for_published_exit, CreatePipe, OutputState, SendHandle, SharedExit,
-    WinPtyProcess, WinPtyReader, WinPtyWriter,
+    create_process_with_attributes, duplicate_handle, start_io_pumps, wait_for_published_exit,
+    CreatePipe, CreatePseudoConsole, OutputState, SendHandle, SendHpcon, SharedExit,
+    SuspendedChild, WaitForSingleObject, WinPtyProcess, WinPtyReader, WinPtyWriter, COORD,
+    CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, HPCON, INVALID_HANDLE_VALUE, S_OK,
 };
 
 struct ControlledProcess(WinPtyProcess);
@@ -403,4 +405,44 @@ async fn write_task_is_not_polled_again_until_a_slot_frees() {
     assert_eq!(task.await.unwrap().unwrap(), b"input".len());
     assert_eq!(polls.load(Ordering::SeqCst), 2);
     assert_eq!(rx.recv().await.unwrap(), b"input");
+}
+
+#[test]
+fn child_dropped_before_it_resumes_is_terminated() {
+    let mut input = (INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE);
+    let mut output = (INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE);
+    // SAFETY: all four pointers are writable for the duration of the calls.
+    unsafe {
+        assert_ne!(
+            CreatePipe(&mut input.0, &mut input.1, std::ptr::null(), 0),
+            0
+        );
+        assert_ne!(
+            CreatePipe(&mut output.0, &mut output.1, std::ptr::null(), 0),
+            0
+        );
+    }
+    let _pipes = [input.0, input.1, output.0, output.1].map(SendHandle);
+    let mut hpc: HPCON = 0;
+    // SAFETY: both pipe ends are valid and `hpc` is writable.
+    let created =
+        unsafe { CreatePseudoConsole(COORD { X: 80, Y: 24 }, input.0, output.1, 0, &mut hpc) };
+    assert_eq!(created, S_OK);
+    let hpc = SendHpcon::new(hpc);
+
+    let mut cmdline: Vec<u16> = "cmd.exe /d /k\0".encode_utf16().collect();
+    let info = create_process_with_attributes(
+        hpc.val,
+        &mut cmdline,
+        std::ptr::null(),
+        std::ptr::null(),
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+    )
+    .unwrap_or_else(|failure| panic!("{}: {}", failure.stage, failure.error));
+    let watcher = duplicate_handle(info.hProcess).unwrap();
+
+    drop(SuspendedChild::new(&info));
+
+    // SAFETY: `watcher` is a valid process handle owned by this test.
+    assert_eq!(unsafe { WaitForSingleObject(watcher.0, 5_000) }, 0);
 }

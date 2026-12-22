@@ -8,7 +8,8 @@
 //! CreatePipe(stdin)  → hStdinRead  (child reads)  / hStdinWrite  (we write)
 //! CreatePipe(stdout) → hStdoutWrite (child writes) / hStdoutRead  (we read)
 //! CreatePseudoConsole(size, hStdinRead, hStdoutWrite) → hPC
-//! CreateProcessW(shell, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE=hPC) → hProcess
+//! CreateProcessW(shell, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE=hPC, suspended) → hProcess
+//! AssignProcessToJobObject(hJob, hProcess), then ResumeThread
 //! ```
 //!
 //! Because anonymous pipes don't support overlapped I/O, all blocking
@@ -38,15 +39,16 @@ use windows_sys::Win32::System::Console::{
     STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOEXW,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOEXW,
 };
 
 use crate::{CommandBuilder, ExitStatus, KillTreeScope, PtySize};
@@ -61,9 +63,6 @@ use crate::{CommandBuilder, ExitStatus, KillTreeScope, PtySize};
 /// rather than depending on a feature flag that may not be stable across
 /// `windows-sys` versions.
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
-
-/// `PROC_THREAD_ATTRIBUTE_JOB_LIST` attribute identifier.
-const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000D;
 
 /// A cursor-position request in terminal output.
 const DSR_QUERY: &[u8] = b"\x1b[6n";
@@ -531,41 +530,23 @@ impl LaunchFailure {
     }
 }
 
-/// Create a process with its pseudoconsole and, when supplied, a job list.
-///
-/// The caller retries this without `job_handle` if the containment attempt
-/// fails. This observes the actual host policy instead of predicting it.
+/// Create a process attached to its pseudoconsole.
 fn create_process_with_attributes(
     hpc: HPCON,
-    job_handle: Option<HANDLE>,
     cmdline: &mut [u16],
     cwd: *const u16,
     environment: *const u16,
     create_flags: PROCESS_CREATION_FLAGS,
 ) -> Result<PROCESS_INFORMATION, LaunchFailure> {
-    let attribute_count = if job_handle.is_some() { 2 } else { 1 };
-    // UpdateProcThreadAttribute retains job-list values until the attribute
-    // list is destroyed, so this backing storage must outlive both
-    // CreateProcessW and DeleteProcThreadAttributeList below.
-    let job_handles: Option<[HANDLE; 1]> = job_handle.map(|handle| [handle]);
     let mut attr_list_size: usize = 0;
     // SAFETY: the documented sizing call accepts a null list pointer.
-    unsafe {
-        InitializeProcThreadAttributeList(
-            std::ptr::null_mut(),
-            attribute_count,
-            0,
-            &mut attr_list_size,
-        )
-    };
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_list_size) };
     let mut attr_list_buf: Vec<u8> = vec![0; attr_list_size];
     let attr_list = attr_list_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
     // SAFETY: the buffer size comes from the documented sizing call. Its
     // alignment relies on the global allocator despite Vec<u8>'s alignment-1
     // request; that assumption is tracked in issue #2.
-    let ok = unsafe {
-        InitializeProcThreadAttributeList(attr_list, attribute_count, 0, &mut attr_list_size)
-    };
+    let ok = unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_list_size) };
     if ok == 0 {
         return Err(LaunchFailure::last_os_error(
             "InitializeProcThreadAttributeList",
@@ -592,32 +573,6 @@ fn create_process_with_attributes(
         // SAFETY: `attr_list` was initialized successfully above.
         unsafe { DeleteProcThreadAttributeList(attr_list) };
         return Err(error);
-    }
-
-    if let Some(job_handles) = job_handles.as_ref() {
-        // The job-list value is an array of job handles, not a pointer to one
-        // handle. The function-scoped backing array remains alive until after
-        // DeleteProcThreadAttributeList has consumed the attribute list.
-        // SAFETY: `attr_list` is initialized, and `job_handles` remains valid
-        // through DeleteProcThreadAttributeList below. It contains the valid
-        // job handle supplied by the caller.
-        let job_ok = unsafe {
-            UpdateProcThreadAttribute(
-                attr_list,
-                0,
-                PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                job_handles.as_ptr() as *const _,
-                std::mem::size_of_val(job_handles),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if job_ok == 0 {
-            let error = LaunchFailure::last_os_error("UpdateProcThreadAttribute(job_list)");
-            // SAFETY: `attr_list` was initialized successfully above.
-            unsafe { DeleteProcThreadAttributeList(attr_list) };
-            return Err(error);
-        }
     }
 
     // SAFETY: zero initialization is valid for STARTUPINFOEXW. `attr_list`
@@ -661,39 +616,70 @@ fn create_process_with_attributes(
     result
 }
 
-fn report_retry(
-    contained: LaunchFailure,
-    retry: Result<PROCESS_INFORMATION, LaunchFailure>,
-) -> io::Result<PROCESS_INFORMATION> {
-    let contained_os_error = contained.error.raw_os_error();
-    match retry {
-        Ok(process) => {
-            tracing::debug!(
-                target: "async_xpty::windows::spawn",
-                contained_stage = contained.stage,
-                contained_os_error,
-                "ConPTY process creation succeeded without a job"
-            );
-            Ok(process)
-        }
-        Err(fallback) => {
-            // SAFETY: the pseudo-handle refers to this process, and the output
-            // is writable. Query only after saving both launch errors.
-            let mut in_job = 0;
-            let queried =
-                unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) };
-            tracing::warn!(
-                target: "async_xpty::windows::spawn",
-                contained_stage = contained.stage,
-                contained_os_error,
-                fallback_stage = fallback.stage,
-                fallback_os_error = fallback.error.raw_os_error(),
-                launcher_in_job = (queried != 0).then_some(in_job != 0),
-                "ConPTY process creation failed after retry without a job"
-            );
-            Err(fallback.error)
+/// A child whose first thread has not run yet.
+///
+/// Dropping it before [`Self::resume`] succeeds terminates the child, so a
+/// failure after its creation leaves no process behind.
+struct SuspendedChild {
+    process: Option<SendHandle>,
+    thread: SendHandle,
+}
+
+impl SuspendedChild {
+    fn new(info: &PROCESS_INFORMATION) -> Self {
+        Self {
+            process: Some(SendHandle(info.hProcess)),
+            thread: SendHandle(info.hThread),
         }
     }
+
+    fn process(&self) -> HANDLE {
+        self.process
+            .as_ref()
+            .expect("a suspended child owns its process handle")
+            .0
+    }
+
+    /// Put the child in a kill-on-close job, or say why it stays outside one.
+    fn contain(&self) -> Result<SendHandle, LaunchFailure> {
+        let job_handle = create_kill_on_close_job()?;
+        // SAFETY: both handles are valid and owned here for the whole call.
+        if unsafe { AssignProcessToJobObject(job_handle.0, self.process()) } == 0 {
+            return Err(LaunchFailure::last_os_error("AssignProcessToJobObject"));
+        }
+        Ok(job_handle)
+    }
+
+    /// Let the child run, and hand over its process handle.
+    fn resume(mut self) -> Result<SendHandle, LaunchFailure> {
+        // SAFETY: `thread` is the child's valid first thread, created suspended.
+        if unsafe { ResumeThread(self.thread.0) } == u32::MAX {
+            return Err(LaunchFailure::last_os_error("ResumeThread"));
+        }
+        Ok(self
+            .process
+            .take()
+            .expect("a suspended child owns its process handle"))
+    }
+}
+
+impl Drop for SuspendedChild {
+    fn drop(&mut self) {
+        if let Some(process) = &self.process {
+            // SAFETY: `process` is the valid handle of a child that never ran.
+            unsafe { TerminateProcess(process.0, 1) };
+        }
+    }
+}
+
+fn report_launch_failure(failure: LaunchFailure) -> io::Error {
+    tracing::warn!(
+        target: "async_xpty::windows::spawn",
+        stage = failure.stage,
+        os_error = failure.error.raw_os_error(),
+        "ConPTY process launch failed"
+    );
+    failure.error
 }
 
 /// Spawn a command in a new ConPTY. Called by [`CommandBuilder::spawn`].
@@ -834,53 +820,40 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
         build_env_block(&map)
     };
     let env_ptr = env_block.as_ptr();
-    let create_flags: PROCESS_CREATION_FLAGS = EXTENDED_STARTUPINFO_PRESENT | 0x0000_0400u32;
+    let create_flags: PROCESS_CREATION_FLAGS =
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | 0x0000_0400u32;
 
-    // ── 10. CreateProcessW, retrying without containment if necessary ────────
-    let create_process = |job_handle| {
-        // CreateProcessW may modify its command-line buffer, so every attempt
-        // starts from the same original command line.
-        let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
-        create_process_with_attributes(
-            hpc.val,
-            job_handle,
-            &mut cmdline_w,
-            cwd_ptr,
-            env_ptr,
-            create_flags,
-        )
+    // ── 10. CreateProcessW, then the job, then the first instruction ─────────
+    // A packaged app (MSIX) runs in a container that Windows creates with the
+    // app's first process and shares between all of them. Creating that process
+    // directly in our job would put the container inside the job, where no
+    // later process of the app could join it. So the child is created outside,
+    // suspended, and joins the job before it runs: its descendants are in it too.
+    let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let pi =
+        create_process_with_attributes(hpc.val, &mut cmdline_w, cwd_ptr, env_ptr, create_flags)
+            .map_err(report_launch_failure)?;
+    let child = SuspendedChild::new(&pi);
+    let (job_handle, kill_tree_scope) = match child.contain() {
+        Ok(job_handle) => (Some(job_handle), KillTreeScope::WholeTree),
+        // A host can refuse the job. The terminal still works without it.
+        Err(failure) => {
+            tracing::warn!(
+                target: "async_xpty::windows::spawn",
+                stage = failure.stage,
+                os_error = failure.error.raw_os_error(),
+                "ConPTY process runs without a job"
+            );
+            (None, KillTreeScope::DirectProcess)
+        }
     };
-    let containment_job = create_kill_on_close_job();
-    let (pi, job_handle, kill_tree_scope) = match containment_job {
-        Ok(job_handle) => match create_process(Some(job_handle.0)) {
-            Ok(pi) => (pi, Some(job_handle), KillTreeScope::WholeTree),
-            // A host job can reject nesting. Retry the actual spawn without a
-            // job instead of attempting to predict that policy in advance.
-            Err(error) => (
-                report_retry(error, create_process(None))?,
-                None,
-                KillTreeScope::DirectProcess,
-            ),
-        },
-        Err(error) => (
-            report_retry(error, create_process(None))?,
-            None,
-            KillTreeScope::DirectProcess,
-        ),
-    };
-
-    // SAFETY: CreateProcessW returned this thread handle, which is no longer
-    // needed after process creation has completed.
-    unsafe { CloseHandle(pi.hThread) };
-
-    // (diagnostics removed)
+    let watcher_handle = duplicate_handle(child.process())?;
+    let process_handle = child.resume().map_err(report_launch_failure)?;
 
     // Watcher: close pseudoconsole when child exits
-    let process_handle = SendHandle(pi.hProcess);
     let (exit_tx, exit_rx) = watch::channel(None);
     {
         let hpc_watcher = Arc::clone(&hpc);
-        let watcher_handle = duplicate_handle(process_handle.0)?;
         task::spawn_blocking(move || {
             let result = wait_for_exit(watcher_handle);
             let _ = exit_tx.send(Some(Arc::new(result)));
