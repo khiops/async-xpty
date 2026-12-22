@@ -249,3 +249,14 @@ async fn first_wait_after_exit_observes_status() {
 async fn first_wait_after_cancel_and_exit_observes_status() {
     exit_before_first_wait(true).await;
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn missing_program_returns_the_native_error() {
+    let error = async_xpty::CommandBuilder::new("async-xpty-no-such-program.exe")
+        .spawn()
+        .await
+        .err()
+        .expect("a missing program must not spawn");
+    assert_eq!(error.raw_os_error(), Some(2)); // ERROR_FILE_NOT_FOUND
+}
