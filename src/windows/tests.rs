@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io;
 use std::io::{Read, Write};
-use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use super::{
     create_process_with_attributes, duplicate_handle, start_io_pumps, wait_for_published_exit,
     CreatePipe, CreatePseudoConsole, OutputState, SendHandle, SendHpcon, SharedExit,
     SuspendedChild, WaitForSingleObject, WinPtyProcess, WinPtyReader, WinPtyWriter, COORD,
-    CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, HPCON, INVALID_HANDLE_VALUE, S_OK,
+    CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, HPCON, S_OK,
 };
 
 struct ControlledProcess(WinPtyProcess);
@@ -409,24 +409,19 @@ async fn write_task_is_not_polled_again_until_a_slot_frees() {
 
 #[test]
 fn child_dropped_before_it_resumes_is_terminated() {
-    let mut input = (INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE);
-    let mut output = (INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE);
-    // SAFETY: all four pointers are writable for the duration of the calls.
-    unsafe {
-        assert_ne!(
-            CreatePipe(&mut input.0, &mut input.1, std::ptr::null(), 0),
-            0
-        );
-        assert_ne!(
-            CreatePipe(&mut output.0, &mut output.1, std::ptr::null(), 0),
-            0
-        );
-    }
-    let _pipes = [input.0, input.1, output.0, output.1].map(SendHandle);
+    let (input, _input_writer) = anonymous_pipe();
+    let (_output_reader, output) = anonymous_pipe();
     let mut hpc: HPCON = 0;
-    // SAFETY: both pipe ends are valid and `hpc` is writable.
-    let created =
-        unsafe { CreatePseudoConsole(COORD { X: 80, Y: 24 }, input.0, output.1, 0, &mut hpc) };
+    // SAFETY: both pipe ends stay open during the call and `hpc` is writable.
+    let created = unsafe {
+        CreatePseudoConsole(
+            COORD { X: 80, Y: 24 },
+            input.as_raw_handle(),
+            output.as_raw_handle(),
+            0,
+            &mut hpc,
+        )
+    };
     assert_eq!(created, S_OK);
     let hpc = SendHpcon::new(hpc);
 
@@ -439,9 +434,10 @@ fn child_dropped_before_it_resumes_is_terminated() {
         EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
     )
     .unwrap_or_else(|failure| panic!("{}: {}", failure.stage, failure.error));
-    let watcher = duplicate_handle(info.hProcess).unwrap();
+    let child = SuspendedChild::new(&info);
+    let watcher = duplicate_handle(child.process()).unwrap();
 
-    drop(SuspendedChild::new(&info));
+    drop(child);
 
     // SAFETY: `watcher` is a valid process handle owned by this test.
     assert_eq!(unsafe { WaitForSingleObject(watcher.0, 5_000) }, 0);

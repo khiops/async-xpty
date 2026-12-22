@@ -346,10 +346,11 @@ mod windows {
     use std::io::{self, Write};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use async_xpty::{CommandBuilder, PtyProcess};
+    use async_xpty::{CommandBuilder, KillTreeScope, PtyProcess};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
@@ -775,5 +776,117 @@ mod windows {
             "grandchild cleanup",
         );
         combine_cleanup(result, cleanup_result, "process cleanup")
+    }
+
+    #[tokio::test]
+    async fn dropping_the_process_terminates_a_cmd_started_grandchild() -> io::Result<()> {
+        let mut grandchild = GrandchildCleanup::new(grandchild_pid_file());
+        let process = CommandBuilder::new("cmd.exe")
+            .args(["/D", "/Q", "/K"])
+            .env(
+                GRANDCHILD_PID_FILE_ENV,
+                grandchild.pid_file.to_string_lossy(),
+            )
+            .env(
+                GRANDCHILD_TEST_EXE_ENV,
+                std::env::current_exe()?.to_string_lossy(),
+            )
+            .spawn()
+            .await?;
+        // As above, this child owns a separate console, so closing the
+        // pseudoconsole does not end it.
+        process
+            .writer()
+            .write_all(
+                b"start \"\" \"%ASYNC_XPTY_GRANDCHILD_TEST_EXE%\" --exact windows::grandchild_fixture --nocapture\r\n",
+            )
+            .await?;
+        let pid = reported_pid_or_pty_error(&process, &grandchild.pid_file).await?;
+        grandchild.arm(pid)?;
+        assert!(grandchild.is_alive()?);
+
+        drop(process);
+
+        wait_until_gone(pid, grandchild.process_handle()).await?;
+        grandchild.cleanup()
+    }
+
+    /// Runs winget, which Windows ships as the App Installer package, outside
+    /// any terminal, and returns its version.
+    fn winget_version() -> String {
+        let output = Command::new("winget.exe")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .expect("winget (App Installer) must be installed and start outside the terminals");
+        assert!(output.status.success(), "winget --version: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Terminal output without its escape sequences.
+    fn visible_text(output: &[u8]) -> String {
+        let output = String::from_utf8_lossy(output);
+        let mut chars = output.chars();
+        let mut text = String::new();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                text.push(c);
+            } else if chars.next() == Some(']') {
+                chars.by_ref().find(|c| *c == '\x07');
+            } else {
+                chars.by_ref().find(|c| c.is_ascii_alphabetic());
+            }
+        }
+        text
+    }
+
+    /// Opens winget in a terminal and waits for the version it prints. `--wait`
+    /// then keeps it running, inside its package's container, until Enter.
+    async fn open_winget(version: &str) -> io::Result<ProcessCleanup> {
+        let process = CommandBuilder::new("winget.exe")
+            .args(["--version", "--wait"])
+            .spawn()
+            .await?;
+        let terminal = ProcessCleanup::new(process);
+        let mut reader = terminal.process().reader();
+        let mut output = Vec::new();
+        let printed = tokio::time::timeout(Duration::from_secs(30), async {
+            while !visible_text(&output).contains(version) {
+                if reader.read_buf(&mut output).await? == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|elapsed| Err(elapsed.into()));
+        printed.map_err(|error| {
+            let output = String::from_utf8_lossy(&output);
+            io::Error::new(error.kind(), format!("{error}; output: {output:?}"))
+        })?;
+        Ok(terminal)
+    }
+
+    /// Windows keeps every process of a package in one container, created with
+    /// the first of them. A terminal that holds that container in its own job
+    /// shuts the app out of every other terminal, and of the rest of the session.
+    #[tokio::test]
+    async fn a_packaged_app_runs_in_two_terminals_at_once() -> io::Result<()> {
+        let version = winget_version();
+        let mut first = open_winget(&version).await?;
+        let mut second = open_winget(&version).await?;
+        assert_eq!(winget_version(), version);
+        assert_eq!(first.process().kill_tree_scope(), KillTreeScope::WholeTree);
+        assert_eq!(second.process().kill_tree_scope(), KillTreeScope::WholeTree);
+
+        let limit = Duration::from_secs(20);
+        first.process().kill_tree()?;
+        tokio::time::timeout(limit, first.process_mut().wait()).await??;
+
+        // The second terminal outlives the first one, and still reads its input.
+        second.process().writer().write_all(b"\r").await?;
+        let status = tokio::time::timeout(limit, second.process_mut().wait()).await??;
+        assert_eq!(status.code(), Some(0));
+        Ok(())
     }
 }

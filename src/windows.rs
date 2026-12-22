@@ -618,8 +618,9 @@ fn create_process_with_attributes(
 
 /// A child whose first thread has not run yet.
 ///
-/// Dropping it before [`Self::resume`] succeeds terminates the child, so a
-/// failure after its creation leaves no process behind.
+/// Dropping it before [`Self::resume`] succeeds asks Windows to terminate the
+/// child, which has run nothing. If this process is itself killed before
+/// [`Self::contain`], nothing does, and the suspended child stays.
 struct SuspendedChild {
     process: Option<SendHandle>,
     thread: SendHandle,
@@ -838,7 +839,7 @@ fn spawn_sync(cmd: &CommandBuilder) -> io::Result<WinPtyProcess> {
         Ok(job_handle) => (Some(job_handle), KillTreeScope::WholeTree),
         // A host can refuse the job. The terminal still works without it.
         Err(failure) => {
-            tracing::warn!(
+            tracing::debug!(
                 target: "async_xpty::windows::spawn",
                 stage = failure.stage,
                 os_error = failure.error.raw_os_error(),
