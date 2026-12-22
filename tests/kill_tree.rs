@@ -870,6 +870,14 @@ mod windows {
         Ok(terminal)
     }
 
+    fn is_running(terminal: &ProcessCleanup) -> io::Result<bool> {
+        let handle = open_fixture_process(terminal.process().pid())?;
+        let alive = process_is_alive(handle);
+        // SAFETY: `handle` was opened above and is not used again.
+        unsafe { CloseHandle(handle) };
+        alive
+    }
+
     /// Windows keeps every process of a package in one container, created with
     /// the first of them. A terminal that holds that container in its own job
     /// shuts the app out of every other terminal, and of the rest of the session.
@@ -879,6 +887,7 @@ mod windows {
         let mut first = open_winget(&version).await?;
         let mut second = open_winget(&version).await?;
         assert_eq!(winget_version(), version);
+        assert!(is_running(&first)? && is_running(&second)?);
         assert_eq!(first.process().kill_tree_scope(), KillTreeScope::WholeTree);
         assert_eq!(second.process().kill_tree_scope(), KillTreeScope::WholeTree);
 
@@ -887,8 +896,7 @@ mod windows {
         tokio::time::timeout(limit, first.process_mut().wait()).await??;
 
         // The second terminal outlives the first one, and still reads its input.
-        let ended = tokio::time::timeout(Duration::from_millis(500), second.process_mut().wait());
-        assert!(ended.await.is_err(), "winget ended before Enter");
+        assert!(is_running(&second)?, "winget ended before Enter");
         second.process().writer().write_all(b"\r").await?;
         let status = tokio::time::timeout(limit, second.process_mut().wait()).await??;
         assert_eq!(status.code(), Some(0));
