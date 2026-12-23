@@ -260,3 +260,73 @@ async fn missing_program_returns_the_native_error() {
         .expect("a missing program must not spawn");
     assert_eq!(error.raw_os_error(), Some(2)); // ERROR_FILE_NOT_FOUND
 }
+
+#[cfg(windows)]
+const ARGUMENTS_FILE_ENV: &str = "ASYNC_XPTY_ARGUMENTS_FILE";
+
+/// Child of `spawned_program_receives_each_argument_as_given`: reports the
+/// arguments it received. A file keeps them apart from terminal rendering.
+#[cfg(windows)]
+#[test]
+fn arguments_fixture() {
+    let Some(path) = std::env::var_os(ARGUMENTS_FILE_ENV) else {
+        return;
+    };
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    std::fs::write(path, arguments.join("\n")).expect("report the arguments");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn spawned_program_receives_each_argument_as_given() {
+    use async_xpty::CommandBuilder;
+    use tokio::time::{timeout, Duration};
+
+    // The test harness reads the extra arguments as more test names to run.
+    let fixture = ["--exact", "arguments_fixture"];
+    let cases: &[&[&str]] = &[
+        // Backslashes before the closing quote.
+        &[r"C:\My Dir\", "next"],
+        &[r"C:\My Dir\\\", "next"],
+        &["tab\there\\", "next"],
+        // Backslashes before an inner quote.
+        &[r#"say \"hi"#, "next"],
+        &[r#"say \\\"hi\\"#, "next"],
+        &[r#"\"""#, "next"],
+        // Backslashes that stand before no quote.
+        &[r"C:\My Dir", "next"],
+        &[r"\\server\My Share\\file", "next"],
+        &[r"C:\Dir\", "next"],
+        // No backslash.
+        &["", "next"],
+        &[r#"say "hi""#, "next"],
+        &["plain", "next"],
+    ];
+    let report = std::env::temp_dir().join(format!("async-xpty-arguments-{}", std::process::id()));
+
+    let mut failures = Vec::new();
+    for case in cases {
+        let mut process = CommandBuilder::new(std::env::current_exe().unwrap().to_string_lossy())
+            .args(fixture)
+            .args(case.iter().copied())
+            .env(ARGUMENTS_FILE_ENV, report.to_string_lossy())
+            .spawn()
+            .await
+            .expect("spawn the fixture");
+        let exit = timeout(Duration::from_secs(60), process.wait()).await;
+        if exit.is_err() {
+            process.kill_tree().ok();
+        }
+        let received = std::fs::read_to_string(&report);
+        std::fs::remove_file(&report).ok();
+        exit.expect("the fixture did not exit")
+            .expect("wait for the fixture");
+
+        let received = received.expect("the fixture reported no arguments");
+        let received: Vec<&str> = received.split('\n').skip(fixture.len()).collect();
+        if received != *case {
+            failures.push(format!("given {case:?}, received {received:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

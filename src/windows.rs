@@ -981,9 +981,10 @@ fn contains_dsr(data: &[u8]) -> bool {
 
 /// Build a properly quoted command line string for `CreateProcessW`.
 ///
-/// Rules (simplified, sufficient for our use case):
-/// - If an argument contains a space or quote, wrap it in double-quotes and
-///   escape internal double-quotes as `\"`.
+/// Follows the Microsoft C runtime rules ("Parsing C command-line arguments"):
+/// - If an argument is empty or contains a space, tab or quote, wrap it in
+///   double-quotes, escape internal double-quotes as `\"`, and double the
+///   backslashes that stand directly before an internal or the closing quote.
 /// - Otherwise pass the argument as-is.
 fn build_cmdline(program: &str, args: &[String]) -> String {
     let mut parts = Vec::with_capacity(1 + args.len());
@@ -1000,8 +1001,19 @@ fn quote_arg(s: &str) -> String {
     } else if !s.contains(' ') && !s.contains('"') && !s.contains('\t') {
         s.to_string()
     } else {
-        let escaped = s.replace('"', "\\\"");
-        format!("\"{}\"", escaped)
+        let mut quoted = String::from("\"");
+        let mut backslashes = 0;
+        for c in s.chars() {
+            if c == '"' {
+                // Double the backslashes already written, then escape the quote.
+                quoted.push_str(&"\\".repeat(backslashes + 1));
+            }
+            backslashes = if c == '\\' { backslashes + 1 } else { 0 };
+            quoted.push(c);
+        }
+        quoted.push_str(&"\\".repeat(backslashes));
+        quoted.push('"');
+        quoted
     }
 }
 
