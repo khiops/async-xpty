@@ -289,6 +289,8 @@ async fn spawned_program_receives_each_argument_as_given() {
         &[r"C:\My Dir\", "next"],
         &[r"C:\My Dir\\\", "next"],
         &["tab\there\\", "next"],
+        &[r"C:\My Dir\", r"C:\Other Dir\", "next"],
+        &[r"C:\My Dir\ ", r"C:\Other Dir\"],
         // Backslashes before an inner quote.
         &[r#"say \"hi"#, "next"],
         &[r#"say \\\"hi\\"#, "next"],
