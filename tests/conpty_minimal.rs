@@ -309,9 +309,12 @@ async fn spawned_program_receives_each_argument_as_given() {
 
     let mut failures = Vec::new();
     for case in cases {
-        let mut process = CommandBuilder::new(std::env::current_exe().unwrap().to_string_lossy())
-            .args(fixture)
-            .args(case.iter().copied())
+        let mut command =
+            CommandBuilder::new(std::env::current_exe().unwrap().to_string_lossy()).args(fixture);
+        for argument in *case {
+            command = command.arg(*argument);
+        }
+        let mut process = command
             .env(ARGUMENTS_FILE_ENV, report.to_string_lossy())
             .spawn()
             .await
