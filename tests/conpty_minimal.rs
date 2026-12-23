@@ -273,7 +273,7 @@ fn arguments_fixture() {
         return;
     };
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    std::fs::write(path, arguments.join("\n")).expect("report the arguments");
+    std::fs::write(path, arguments.join("\0")).expect("report the arguments");
 }
 
 #[cfg(windows)]
@@ -293,6 +293,7 @@ async fn spawned_program_receives_each_argument_as_given() {
         &[r#"say \"hi"#, "next"],
         &[r#"say \\\"hi\\"#, "next"],
         &[r#"\"""#, "next"],
+        &[r#"a\\"b\"c\"#, "next"],
         // Backslashes that stand before no quote.
         &[r"C:\My Dir", "next"],
         &[r"\\server\My Share\\file", "next"],
@@ -319,11 +320,13 @@ async fn spawned_program_receives_each_argument_as_given() {
         }
         let received = std::fs::read_to_string(&report);
         std::fs::remove_file(&report).ok();
-        exit.expect("the fixture did not exit")
+        let status = exit
+            .expect("the fixture did not exit")
             .expect("wait for the fixture");
+        assert!(status.success(), "the fixture failed: {status:?}");
 
         let received = received.expect("the fixture reported no arguments");
-        let received: Vec<&str> = received.split('\n').skip(fixture.len()).collect();
+        let received: Vec<&str> = received.split('\0').skip(fixture.len()).collect();
         if received != *case {
             failures.push(format!("given {case:?}, received {received:?}"));
         }

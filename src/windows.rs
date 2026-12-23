@@ -981,11 +981,16 @@ fn contains_dsr(data: &[u8]) -> bool {
 
 /// Build a properly quoted command line string for `CreateProcessW`.
 ///
-/// Follows the Microsoft C runtime rules ("Parsing C command-line arguments"):
+/// Arguments follow the Microsoft C runtime rules ("Parsing C command-line
+/// arguments"):
 /// - If an argument is empty or contains a space, tab or quote, wrap it in
 ///   double-quotes, escape internal double-quotes as `\"`, and double the
 ///   backslashes that stand directly before an internal or the closing quote.
 /// - Otherwise pass the argument as-is.
+///
+/// The runtime reads the program name by a simpler rule, without escapes. The
+/// same quoting suits it: a Windows file name has no quote and no backslash at
+/// its end.
 fn build_cmdline(program: &str, args: &[String]) -> String {
     let mut parts = Vec::with_capacity(1 + args.len());
     parts.push(quote_arg(program));

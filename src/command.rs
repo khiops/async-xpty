@@ -49,6 +49,11 @@ impl CommandBuilder {
     }
 
     /// Append a single argument.
+    ///
+    /// On Windows, arguments are quoted by the Microsoft C runtime rules.
+    /// `cmd.exe` reads the command text after `/c` or `/k` by its own rules: if
+    /// that text contains a space, tab or quote, `cmd.exe` sees `\"` for each
+    /// quote, and twice the backslashes directly before a quote or at the end.
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());
         self
